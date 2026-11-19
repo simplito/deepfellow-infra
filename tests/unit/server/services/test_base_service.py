@@ -3034,7 +3034,7 @@ async def test_update_instance_progress_wait_covers_the_uninstall_step_too(base2
     with (
         patch.object(base2_svc, "_uninstall_instance", new=slow_uninstall),
         patch.object(base2_svc, "_install_instance", new=AsyncMock(return_value=PromiseWithProgress(value={}))),
-        patch("server.services.base2_service._INSTANCE_INSTALL_STATUS_WAIT_TIMEOUT_SECONDS", 0.01),
+        patch("server.services.base2_service._INSTANCE_INSTALL_STATUS_WAIT_TIMEOUT_SECONDS", 0.001),
         patch("server.services.base2_service._INSTANCE_UPDATE_STATUS_WAIT_TIMEOUT_SECONDS", 1.0),
     ):
         task = asyncio.create_task(base2_svc.update_instance("default", InstallServiceIn(spec={})))
@@ -3042,9 +3042,9 @@ async def test_update_instance_progress_wait_covers_the_uninstall_step_too(base2
 
         # The uninstall alone already runs well past install_instance's (much shorter) setup
         # timeout, but must not trip update_instance's own, wider budget.
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
         progress_task = asyncio.create_task(base2_svc.get_instance_install_progress("default"))
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
         assert not progress_task.done()
 
         release_uninstall.set()
@@ -3985,11 +3985,12 @@ async def test_stop_docker_shields_teardown_from_a_second_cancellation(base2_svc
     """A second cancellation of the caller (e.g. a repeated cancel request) must not kill the teardown
     subprocess mid-flight - it should keep running to completion even though the caller unwinds."""
     teardown_started = asyncio.Event()
+    release_teardown = asyncio.Event()
     teardown_finished = asyncio.Event()
 
     async def slow_stop_docker(*args: object, **kwargs: object) -> None:
         teardown_started.set()
-        await asyncio.sleep(0.2)
+        await release_teardown.wait()
         teardown_finished.set()
 
     base2_deps["docker_service"].stop_docker = AsyncMock(side_effect=slow_stop_docker)
@@ -4003,6 +4004,7 @@ async def test_stop_docker_shields_teardown_from_a_second_cancellation(base2_svc
         await outer_task
 
     assert not teardown_finished.is_set()
+    release_teardown.set()
     await asyncio.wait_for(teardown_finished.wait(), timeout=1)
 
 
@@ -4013,16 +4015,22 @@ async def test_stop_docker_logs_failure_via_done_callback_when_shield_swallows_i
     """A real teardown failure that lands concurrently with the caller's own cancellation must still be
     logged - asyncio.shield alone would otherwise let that exception go unretrieved and silently dropped."""
     teardown_started = asyncio.Event()
+    release_teardown = asyncio.Event()
+    failure_logged = asyncio.Event()
 
     async def failing_stop_docker(*args: object, **kwargs: object) -> None:
         teardown_started.set()
-        await asyncio.sleep(0.1)
+        await release_teardown.wait()
         raise RuntimeError("teardown boom")
 
     base2_deps["docker_service"].stop_docker = AsyncMock(side_effect=failing_stop_docker)
     docker_options = MagicMock()
 
+    def _record_error(*_args: object, **_kwargs: object) -> None:
+        failure_logged.set()
+
     with patch("server.services.base2_service.logger") as mock_logger:
+        mock_logger.error.side_effect = _record_error
         outer_task = asyncio.create_task(base2_svc._stop_docker(docker_options))  # pyright: ignore[reportPrivateUsage]
         await asyncio.wait_for(teardown_started.wait(), timeout=1)
 
@@ -4030,7 +4038,9 @@ async def test_stop_docker_logs_failure_via_done_callback_when_shield_swallows_i
         with pytest.raises(asyncio.CancelledError):
             await outer_task
 
-        await asyncio.sleep(0.2)  # let the shielded teardown task actually fail and its done-callback run
+        # Let the shielded teardown task actually fail now that the caller is gone, then wait for its done-callback.
+        release_teardown.set()
+        await asyncio.wait_for(failure_logged.wait(), timeout=1)
         mock_logger.error.assert_called_once()
 
 

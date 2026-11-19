@@ -519,17 +519,27 @@ async def test_download_writes_world_readable_files_and_leaves_no_temp_files(
 @pytest.mark.asyncio
 async def test_download_keeps_partial_for_resume_after_dropped_connection_and_resumes(tmp_path: Path) -> None:
     registry = _FakeRegistry()
+    model_blob_streaming = asyncio.Event()
+    client_read_model_bytes = asyncio.Event()
 
     async def broken_blob(request: web.Request) -> web.StreamResponse:
         if request.match_info["digest"] != _digest(_MODEL_BLOB):
             return await registry.blob(request)
+        model_blob_streaming.set()
         response = web.StreamResponse(headers={"Content-Length": str(len(_MODEL_BLOB))})
         await response.prepare(request)
         await response.write(_MODEL_BLOB[:100])
-        await asyncio.sleep(0.1)  # let the client read the bytes before the connection goes away
+        # Let the client read (and write out) the bytes before the connection goes away.
+        await asyncio.wait_for(client_read_model_bytes.wait(), timeout=5)
         assert request.transport is not None
         request.transport.close()
         return response
+
+    async def collect_signalling_model_bytes(client: OllamaRegistryClient) -> None:
+        # Blobs download one after another, so a byte packet once the model blob is being served is from that blob.
+        async for packet in client.download(_REF):
+            if isinstance(packet, DownloadedPacket) and model_blob_streaming.is_set():
+                client_read_model_bytes.set()
 
     app = web.Application()
     app.router.add_get("/v2/{namespace}/{name}/manifests/{tag}", registry.manifest)
@@ -538,7 +548,7 @@ async def test_download_keeps_partial_for_resume_after_dropped_connection_and_re
     await broken_server.start_server()
     try:
         with pytest.raises(OllamaRegistryError, match="interrupted"):
-            await _collect(_client(tmp_path, broken_server), _REF)
+            await collect_signalling_model_bytes(_client(tmp_path, broken_server))
     finally:
         await broken_server.close()
     partial = tmp_path / ".infra-downloads" / (_blob_name(_MODEL_BLOB) + ".partial")

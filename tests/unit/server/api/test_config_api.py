@@ -123,8 +123,27 @@ def model_downloader() -> MagicMock:
     return MagicMock()
 
 
+@pytest.fixture(scope="module")
+def shared_app() -> FastAPI:
+    # Route registration is the slow part of building the app, so do it once per module.
+    # Tests must not use this directly; they go through `app`, which isolates `dependency_overrides`.
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(router)
+    return app
+
+
+@pytest.fixture
+def app(shared_app: FastAPI) -> Generator[FastAPI]:
+    """Shared app with no dependency overrides; overrides set by the test are cleared on teardown."""
+    shared_app.dependency_overrides.clear()
+    yield shared_app
+    shared_app.dependency_overrides.clear()
+
+
 @pytest.fixture
 def client(
+    app: FastAPI,
     config: MagicMock,
     parent_infra: MagicMock,
     task_manager: MagicMock,
@@ -133,9 +152,6 @@ def client(
     infra_websocket_server: MagicMock,
     model_downloader: MagicMock,
 ) -> Generator[TestClient]:
-    app = FastAPI()
-    register_exception_handlers(app)
-    app.include_router(router)
     app.dependency_overrides[auth_admin] = lambda: "test-key"
     app.dependency_overrides[get_config] = lambda: config
     app.dependency_overrides[get_parent_infra] = lambda: parent_infra

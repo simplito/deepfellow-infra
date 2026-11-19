@@ -4,6 +4,7 @@
 """Tests for GET /admin/services/{id}/docker-tags endpoint."""
 
 import time
+from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -58,11 +59,26 @@ def services_manager(service_out: RetrieveServiceOut) -> MagicMock:
     return manager
 
 
-@pytest.fixture
-def client(services_manager: MagicMock, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setattr("server.api.services.get_nvidia_max_cuda_version", AsyncMock(return_value=None))
+@pytest.fixture(scope="module")
+def shared_app() -> FastAPI:
+    # Route registration is the slow part of building the app, so do it once per module.
+    # Tests must not use this directly; they go through `app`, which isolates `dependency_overrides`.
     app = FastAPI()
     app.include_router(router)
+    return app
+
+
+@pytest.fixture
+def app(shared_app: FastAPI) -> Generator[FastAPI]:
+    """Shared app with no dependency overrides; overrides set by the test are cleared on teardown."""
+    shared_app.dependency_overrides.clear()
+    yield shared_app
+    shared_app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def client(app: FastAPI, services_manager: MagicMock, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setattr("server.api.services.get_nvidia_max_cuda_version", AsyncMock(return_value=None))
     app.dependency_overrides[get_services_manager] = lambda: services_manager
     app.dependency_overrides[auth_admin] = lambda: "admin"
     return TestClient(app)
@@ -176,7 +192,7 @@ def test_get_docker_tags_image_prefers_hardware_aware_repo_over_spec_field(clien
     assert response.json()["image"] == "public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo"
 
 
-def test_get_docker_tags_image_fallback_to_service_id_when_no_docker_tags_field(services_manager: MagicMock) -> None:
+def test_get_docker_tags_image_fallback_to_service_id_when_no_docker_tags_field(app: FastAPI, services_manager: MagicMock) -> None:
     service_no_field = RetrieveServiceOut(
         id=SERVICE_ID,
         type=SERVICE_ID,
@@ -190,8 +206,6 @@ def test_get_docker_tags_image_fallback_to_service_id_when_no_docker_tags_field(
         has_docker=True,
     )
     services_manager.get_service = AsyncMock(return_value=service_no_field)
-    app = FastAPI()
-    app.include_router(router)
     app.dependency_overrides[get_services_manager] = lambda: services_manager
     app.dependency_overrides[auth_admin] = lambda: "admin"
     client = TestClient(app)

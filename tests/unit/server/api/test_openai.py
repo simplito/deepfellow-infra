@@ -47,10 +47,25 @@ def registry() -> MagicMock:
     return mock
 
 
-def _make_app(registry: MagicMock) -> FastAPI:
+@pytest.fixture(scope="module")
+def shared_app() -> FastAPI:
+    # Building the app (route registration) and its OpenAPI schema is the slow part, so do it once per module.
+    # Tests must not use this directly; they go through `app`, which isolates `dependency_overrides`.
     app = FastAPI()
     register_exception_handlers(app)
     app.include_router(router)
+    return app
+
+
+@pytest.fixture
+def app(shared_app: FastAPI) -> Generator[FastAPI]:
+    """Shared app with no dependency overrides; overrides set by the test are cleared on teardown."""
+    shared_app.dependency_overrides.clear()
+    yield shared_app
+    shared_app.dependency_overrides.clear()
+
+
+def _override_dependencies(app: FastAPI, registry: MagicMock) -> FastAPI:
     app.dependency_overrides[auth_server] = lambda: "test-key"
     app.dependency_overrides[get_endpoint_registry] = lambda: registry
     app.dependency_overrides[get_config] = lambda: AppSettings()  # pyright: ignore[reportCallIssue]
@@ -58,15 +73,12 @@ def _make_app(registry: MagicMock) -> FastAPI:
 
 
 @pytest.fixture
-def client(registry: MagicMock) -> Generator[TestClient]:
-    with TestClient(_make_app(registry)) as c:
+def client(app: FastAPI, registry: MagicMock) -> Generator[TestClient]:
+    with TestClient(_override_dependencies(app, registry)) as c:
         yield c
 
 
-def test_auth_required_returns_403_without_token() -> None:
-    app = FastAPI()
-    register_exception_handlers(app)
-    app.include_router(router)
+def test_auth_required_returns_403_without_token(app: FastAPI) -> None:
     # No dependency overrides — auth_server will reject missing token
     with TestClient(app, raise_server_exceptions=False) as client:
         resp = client.get("/v1/models")
@@ -546,10 +558,7 @@ def test_post_systemone_returns_backend_error_unchanged(registry: MagicMock, cli
     assert resp.json() == {"error": "too many questions"}
 
 
-def test_post_systemone_requires_auth() -> None:
-    app = FastAPI()
-    register_exception_handlers(app)
-    app.include_router(router)
+def test_post_systemone_requires_auth(app: FastAPI) -> None:
     with TestClient(app, raise_server_exceptions=False) as client:
         resp = client.post("/v1/systemone", json=SYSTEMONE_BODY)
 
@@ -624,10 +633,10 @@ def test_custom_endpoint_openapi_documents_route_header(method: str, client: Tes
     assert "route_unavailable" in operation["responses"]["503"]["description"]
 
 
-def test_custom_endpoint_rejects_path_traversal(registry: MagicMock, auth_header: dict[str, str]) -> None:
+def test_custom_endpoint_rejects_path_traversal(app: FastAPI, registry: MagicMock, auth_header: dict[str, str]) -> None:
     # Use percent-encoded `..` so the HTTP client doesn't normalize the path.
     # FastAPI decodes it and the SafePath validator should reject it.
-    with TestClient(_make_app(registry), raise_server_exceptions=False) as client:
+    with TestClient(_override_dependencies(app, registry), raise_server_exceptions=False) as client:
         resp = client.get("/custom/foo%2F..%2Fetc%2Fpasswd", headers=auth_header)
 
     assert resp.status_code == 400
@@ -672,8 +681,8 @@ def test_mcp_endpoint_passes_full_path_to_registry(registry: MagicMock, client: 
     assert registry.execute_mcp_endpoints.call_args.args[0] == "my-mcp/sse"
 
 
-def test_mcp_endpoint_rejects_path_traversal(registry: MagicMock, auth_header: dict[str, str]) -> None:
-    with TestClient(_make_app(registry), raise_server_exceptions=False) as client:
+def test_mcp_endpoint_rejects_path_traversal(app: FastAPI, registry: MagicMock, auth_header: dict[str, str]) -> None:
+    with TestClient(_override_dependencies(app, registry), raise_server_exceptions=False) as client:
         resp = client.get("/mcp/foo%2F..%2Fetc%2Fpasswd", headers=auth_header)
 
     assert resp.status_code == 400
