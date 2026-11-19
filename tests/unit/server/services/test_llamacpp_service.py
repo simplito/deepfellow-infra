@@ -29,7 +29,15 @@ from server.services.llamacpp_service import (
     _read_models,  # pyright: ignore[reportPrivateUsage]
 )
 from server.services.model_catalog_refresh import huggingface_refresh_guard
-from server.utils.core import DownloadedPacket, PreDownloadPacket, Stream, StreamChunk, StreamChunkProgress, SuccessDownloadPacket
+from server.utils.core import (
+    DownloadedPacket,
+    PreDownloadPacket,
+    Stream,
+    StreamChunk,
+    StreamChunkProgress,
+    SuccessDownloadPacket,
+    normalize_name,
+)
 from server.utils.docker_image_version import newest_docker_tag
 from server.utils.hardware import CpuInfo, GpuInfo, IntelGpuInfo, NvidiaGpuInfo
 from tests.unit.server.real_docker_tags import real_tags
@@ -647,6 +655,30 @@ async def test_install_model_falls_back_to_generated_container_name(svc: LLamacp
 
     docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
     assert docker_options.container_name == deps["docker_service"].get_docker_container_name.return_value
+
+
+@pytest.mark.asyncio
+async def test_install_model_on_non_default_instance_uses_docker_safe_name(
+    svc: LLamacppService, deps: dict[str, Any], tmp_path: Path
+) -> None:
+    _setup_install_mocks(svc, deps)
+    svc.instances_info["cpu"] = Instance(None, None, {}, InstanceConfig())
+    svc.instances_info["cpu"].installed = _make_installed_info(svc, "cpu")
+    svc.load_default_models("cpu")
+    model_id = next(iter(svc.models["cpu"]))
+
+    with (
+        patch.object(svc, "_download_model_or_set_progress", new_callable=AsyncMock, return_value=(tmp_path / "model.gguf", "model.gguf")),  # pyright: ignore[reportPrivateUsage]
+        patch("server.services.llamacpp_service.get_gguf_context_window", new_callable=AsyncMock, return_value=4096),
+        patch("server.services.llamacpp_service.get_base_url", return_value="http://localhost:8080"),
+        patch.object(svc, "get_specified_hardware_parts", return_value=[]),
+    ):
+        promise = await svc._install_model("cpu", model_id, InstallModelIn(spec={}))  # pyright: ignore[reportPrivateUsage]
+        await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert docker_options.name == f"llamacpp-cpu-{normalize_name(model_id)}"
+    deps["docker_service"].get_docker_container_name.assert_called_once_with(docker_options.name)
 
 
 @pytest.mark.asyncio

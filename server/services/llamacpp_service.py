@@ -694,7 +694,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                     command_options.append("--jinja")
                 command = " ".join(command_options)
                 subnet = self.docker_service.get_docker_subnet()
-                service_name = f"{self.get_id(instance)}-{normalize_name(model_id)}"
+                service_name = f"{self.get_service_id(instance)}-{normalize_name(model_id)}"
                 hardware_parts = self.get_specified_hardware_parts(installed.parsed_options.hardware)
                 image = self._get_image(hardware_parts, installed.options.spec.get("image_version") if installed.options else None)
                 docker_options = DockerOptions(
