@@ -459,8 +459,11 @@ def test_reasoning_config_summary_and_generate_summary_valid(value: str) -> None
     config = ReasoningConfig(summary=value, generate_summary=value)  # pyright: ignore[reportArgumentType]
 
     assert config.summary == value
-    with pytest.deprecated_call():
-        assert config.generate_summary == value
+    assert config.generate_summary == value
+
+
+def test_reasoning_config_generate_summary_marked_deprecated_in_schema() -> None:
+    assert ReasoningConfig.model_json_schema()["properties"]["generate_summary"]["deprecated"] is True
 
 
 def test_reasoning_config_summary_invalid() -> None:

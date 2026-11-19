@@ -117,6 +117,13 @@ def _make_config(*, docker_subnet: str = "", stop_on_shutdown: bool = False, ote
     return cfg
 
 
+def _fake_add_task_safe(coro: Any, *_args: Any) -> "asyncio.Future[Any]":
+    """Stand in for `TaskManager.add_task_safe`: close the coroutine instead of leaving it never awaited."""
+    if asyncio.iscoroutine(coro):
+        coro.close()
+    return asyncio.get_running_loop().create_future()
+
+
 def _apply_base_patches(active_patches: dict[str, Mock], *, config: MagicMock | None = None) -> MagicMock:
     cfg = config or _make_config()
     active_patches["server.lifecycle.load_config"].return_value = cfg
@@ -132,7 +139,7 @@ def _apply_base_patches(active_patches: dict[str, Mock], *, config: MagicMock | 
     ctx.load_services = AsyncMock()
 
     task_mgr = active_patches["server.lifecycle.TaskManager"].return_value
-    task_mgr.add_task_safe = MagicMock(side_effect=lambda *_args: asyncio.get_running_loop().create_future())  # pyright: ignore[reportUnknownLambdaType]
+    task_mgr.add_task_safe = MagicMock(side_effect=_fake_add_task_safe)
 
     parent = active_patches["server.lifecycle.ParentInfra"].return_value
     parent.run = MagicMock(return_value=MagicMock())
@@ -402,7 +409,9 @@ async def test_lifespan_shutdown_cancels_loading_before_stopping_services(app: F
     svc_mgr.stop_all_services.side_effect = lambda: order.append("stop services")
     tasks: list[asyncio.Future[None]] = []
 
-    def add_task_safe(*_args: Any) -> asyncio.Future[None]:
+    def add_task_safe(coro: Any, *_args: Any) -> asyncio.Future[None]:
+        if asyncio.iscoroutine(coro):
+            coro.close()
         tasks.append(asyncio.get_running_loop().create_future())
         return tasks[-1]
 
