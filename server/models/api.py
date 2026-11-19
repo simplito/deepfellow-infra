@@ -323,7 +323,7 @@ class ChatCompletionRequest(BaseModel):
                 "used to control costs for text generated via API. This value is now deprecated in favor of "
                 "`max_completion_tokens`, and is not compatible with o-series models."
             ),
-            deprecated=True,
+            json_schema_extra={"deprecated": True},
         ),
     ] = None
     response_format: Annotated[
@@ -1362,7 +1362,7 @@ class ReasoningConfig(BaseModel):
     ] = None
     generate_summary: Annotated[
         Literal["auto", "concise", "detailed"] | None,
-        Field(deprecated=True, description="Deprecated in favor of `summary`."),
+        Field(json_schema_extra={"deprecated": True}, description="Deprecated in favor of `summary`."),
     ] = None
     context: Annotated[
         Literal["auto", "current_turn", "all_turns"] | None,
@@ -1705,7 +1705,7 @@ class ResponsesRequest(BaseModel):
     ] = None
     service_tier: Annotated[
         Literal["auto", "default", "flex", "priority"] | None,
-        Field(deprecated=True, description="[Not supported. Placeholder for compatibility]"),
+        Field(json_schema_extra={"deprecated": True}, description="[Not supported. Placeholder for compatibility]"),
     ] = None
     store: Annotated[
         bool | None,
@@ -1726,7 +1726,7 @@ class ResponsesRequest(BaseModel):
     user: Annotated[
         str | None,
         Field(
-            deprecated=True,
+            json_schema_extra={"deprecated": True},
             description=(
                 "This field is being replaced by `safety_identifier` and `prompt_cache_key`. "
                 "Use `prompt_cache_key` instead to maintain caching optimizations. A stable identifier for your end-users."

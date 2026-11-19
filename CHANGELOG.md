@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Requires `typer>=0.29.1` (was `>=0.20.0`), dropping click 9.0 deprecation warnings.
+
 ### Fixed
 
 - Installing a model on a non-default llama.cpp instance no longer fails with `invalid container name`.

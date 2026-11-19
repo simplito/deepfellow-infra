@@ -42,7 +42,7 @@ dev = [
     "freezegun>=1.5.2",
     "pyright>=1.1.407",
     "pytest-xdist>=3.8.0",
-    "typer>=0.20.0",
+    "typer>=0.29.1",
     "vulture>=2.16",
     "watchfiles>=1.1.0",
 ]
