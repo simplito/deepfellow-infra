@@ -1,4 +1,5 @@
 schema: spec-driven
+skillsScope: project
 
 context: |
   DeepFellow Infra is a self-hosted AI infrastructure stack.
