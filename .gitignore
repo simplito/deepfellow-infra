@@ -13,7 +13,7 @@ __pycache__
 /.claude/settings.json
 /.claude/settings.local.md
 .claude/settings.local.json
-.claude/skills/openspec-explore/memory/
+.agents/skills/openspec-explore/memory/
 CLAUDE.local.md
 memory
 
