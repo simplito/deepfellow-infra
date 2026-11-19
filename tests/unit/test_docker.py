@@ -1664,10 +1664,11 @@ esac
         patch("asyncio.create_subprocess_exec", side_effect=capture_create_subprocess_exec),
     ):
         task = asyncio.create_task(docker_service.install_and_run_docker(options))
-        for _ in range(100):
-            if pid_file.exists():
+        for _ in range(1000):
+            # The child writes the pidfile before create_subprocess_exec returns, so also wait for the capture.
+            if captured_procs and pid_file.exists():
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.005)
         else:
             pytest.fail("fake docker compose up never started")
 

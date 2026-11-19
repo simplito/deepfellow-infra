@@ -6,7 +6,7 @@ import inspect
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -40,6 +40,24 @@ def _synchronous_daemon_threads() -> Any:
             self._target(*self._args, **self._kwargs)
 
     return patch("server.utils.tracing.threading.Thread", side_effect=_ImmediateThread)
+
+
+class _ContentionSignalingLock(asyncio.Lock):
+    """`asyncio.Lock` that sets `contended` once a caller starts waiting on it while it is held.
+
+    Lets a serialization test wait until the second call is parked on the lock (deterministically,
+    without a wall-clock sleep) before asserting it hasn't run; a call that bypasses the lock never
+    sets it, so the test's `wait_for()` times out and fails.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.contended = asyncio.Event()
+
+    async def acquire(self) -> Literal[True]:
+        if self.locked():
+            self.contended.set()
+        return await super().acquire()
 
 
 def _make_config(enabled: bool = True, endpoint: str = "http://localhost:4317") -> MagicMock:
@@ -1213,13 +1231,16 @@ async def test_otlp_logging_teardown_calls_are_serialized() -> None:
         release.wait(timeout=2)
         active -= 1
 
+    lock = _ContentionSignalingLock()
+    manager._lock = lock  # pyright: ignore[reportPrivateUsage]
+
     with patch.object(manager, "_shutdown_provider", side_effect=_blocking_shutdown) as mock_shutdown:
         first = asyncio.create_task(manager.teardown())
         await asyncio.to_thread(started.wait, 2)
         manager._provider = MagicMock()  # pyright: ignore[reportPrivateUsage]
         second = asyncio.create_task(manager.teardown())
-        # Give an unserialized second shutdown time to reach its worker thread.
-        await asyncio.sleep(0.2)
+        # Wait until the second teardown is parked on the lock (an unserialized one never gets there).
+        await asyncio.wait_for(lock.contended.wait(), timeout=2)
         assert not second.done()
         assert mock_shutdown.call_count == 1
         release.set()
@@ -1272,6 +1293,8 @@ async def test_otlp_logging_reconfigure_waits_for_in_flight_teardown() -> None:
     manager._provider = MagicMock()  # pyright: ignore[reportPrivateUsage]
     release = threading.Event()
     started = threading.Event()
+    lock = _ContentionSignalingLock()
+    manager._lock = lock  # pyright: ignore[reportPrivateUsage]
 
     def _blocking_shutdown(_provider: Any) -> None:
         started.set()
@@ -1284,8 +1307,8 @@ async def test_otlp_logging_reconfigure_waits_for_in_flight_teardown() -> None:
         teardown = asyncio.create_task(manager.teardown())
         await asyncio.to_thread(started.wait, 2)
         reconfigure = asyncio.create_task(manager.reconfigure(cfg))
-        # Give an unserialized reconfigure() time to reach its own provider shutdown.
-        await asyncio.sleep(0.2)
+        # Wait until reconfigure() is parked on the lock (an unserialized one never gets there).
+        await asyncio.wait_for(lock.contended.wait(), timeout=2)
         assert not reconfigure.done()
         assert mock_shutdown.call_count == 1
         assert mock_setup.call_count == 0
@@ -1303,6 +1326,8 @@ async def test_shutdown_calls_are_serialized() -> None:
     t._provider = MagicMock()  # pyright: ignore[reportPrivateUsage]
     release = threading.Event()
     started = threading.Event()
+    lock = _ContentionSignalingLock()
+    t._lock = lock  # pyright: ignore[reportPrivateUsage]
 
     def _blocking_shutdown(_provider: Any) -> None:
         started.set()
@@ -1312,8 +1337,8 @@ async def test_shutdown_calls_are_serialized() -> None:
         first = asyncio.create_task(t.shutdown())
         await asyncio.to_thread(started.wait, 2)
         second = asyncio.create_task(t.shutdown())
-        # Give an unserialized second shutdown time to reach its own provider shutdown.
-        await asyncio.sleep(0.2)
+        # Wait until the second shutdown is parked on the lock (an unserialized one never gets there).
+        await asyncio.wait_for(lock.contended.wait(), timeout=2)
         assert not second.done()
         assert mock_shutdown.call_count == 1
         release.set()
@@ -1399,6 +1424,8 @@ async def test_otlp_logging_reconfigure_queued_behind_close_does_not_set_up() ->
     manager._provider = MagicMock()  # pyright: ignore[reportPrivateUsage]
     release = threading.Event()
     started = threading.Event()
+    lock = _ContentionSignalingLock()
+    manager._lock = lock  # pyright: ignore[reportPrivateUsage]
 
     def _blocking_shutdown(_provider: Any) -> None:
         started.set()
@@ -1408,7 +1435,8 @@ async def test_otlp_logging_reconfigure_queued_behind_close_does_not_set_up() ->
         closing = asyncio.create_task(manager.close())
         await asyncio.to_thread(started.wait, 2)
         reconfigure = asyncio.create_task(manager.reconfigure(cfg))
-        await asyncio.sleep(0.2)
+        # Make sure reconfigure() is actually queued behind close() before close() finishes.
+        await asyncio.wait_for(lock.contended.wait(), timeout=2)
         release.set()
         await asyncio.gather(closing, reconfigure)
 

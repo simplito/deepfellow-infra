@@ -1502,11 +1502,12 @@ async def test_start_sync_task_cancels_existing_task(svc: OllamaExternalService)
 
 @pytest.mark.asyncio
 async def test_start_sync_task_loop_breaks_when_not_installed(svc: OllamaExternalService) -> None:
-    with patch("asyncio.sleep", new_callable=AsyncMock):
+    with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
         svc._start_sync_task("default", 1)  # pyright: ignore[reportPrivateUsage]
         task = svc._sync_tasks["default"]  # pyright: ignore[reportPrivateUsage]
+        await task
 
-    await task
+    assert sleep.await_args_list == [call(1)]
 
 
 @pytest.mark.asyncio
