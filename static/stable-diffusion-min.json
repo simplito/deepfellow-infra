@@ -80,6 +80,15 @@
             "filename": "yomama-25d.safetensors",
             "model_url": "https://civitai.com/models/959233/yomama-25d-illustrious-pony?modelVersionId=1085088",
             "size": "6.46GB"
+        },
+        {
+            "name": "Stable Diffusion 1.5",
+            "filetype": "Stable-diffusion",
+            "type": "txt2img",
+            "url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/main/v1-5-pruned-emaonly.safetensors?download=true",
+            "filename": "v1-5-pruned-emaonly.safetensors",
+            "model_url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5",
+            "size": "4.27GB"
         }
     ]
 }
