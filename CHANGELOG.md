@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The OpenSpec skills (`openspec-*`) are regenerated with `openspec update` from OpenSpec 2.1.0 instead of 1.15.0. They live in `.agents/skills/`; `.claude/skills/openspec-*` are links to them. The `/opsx:*` commands are gone — use the matching skill (`/opsx:propose` becomes `/openspec-propose`). `openspec/config.yaml` records `skillsScope: project`, so `openspec update` keeps the skills in the repo without asking.
 - Speed up tests
 - Requires `typer>=0.29.1` (was `>=0.20.0`), dropping click 9.0 deprecation warnings.
+- E2e upgrade prints the Infra stop time and saves shutdown diagnostics when Infra does not stop in time.
+- E2e cleanup reports an unreachable Infra in one error instead of one per model and service.
 
 ### Fixed
 

@@ -3,6 +3,7 @@
 
 """Install/teardown of a scenario's service and model, with a session ledger as a safety net."""
 
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,6 +11,9 @@ from typing import Any
 
 from tests.e2e.client import E2EClient, is_transient
 from tests.e2e.scenarios import Scenario
+
+HEALTH_ATTEMPTS = 3
+HEALTH_RETRY_DELAY = 2.0
 
 
 class TeardownError(Exception):
@@ -50,6 +54,8 @@ class Ledger:
 
     def sweep(self) -> list[str]:
         """Remove everything still recorded; return the errors hit along the way."""
+        if error := self.unreachable(self.models, self.services):
+            return [error]
         errors: list[str] = []
         for service_id, model_id in list(self.models):
             try:
@@ -62,6 +68,25 @@ class Ledger:
             except Exception as e:
                 errors.append(f"service {service_id}: {e}")
         return errors
+
+    def unreachable(self, models: Sequence[tuple[str, str]], services: Sequence[str]) -> str | None:
+        """One error for everything left when Infra does not answer at all, instead of one per removal; None if it does."""
+        if not (models or services) or self._answers():
+            return None
+        left: list[str] = []
+        if models:
+            left.append("models " + ", ".join(f"{service_id}/{model_id}" for service_id, model_id in models))
+        if services:
+            left.append("services " + ", ".join(services))
+        return f"{self.client.settings.base_url} is unreachable; not removed: " + "; ".join(left)
+
+    def _answers(self) -> bool:
+        for attempt in range(HEALTH_ATTEMPTS):
+            if attempt:
+                time.sleep(HEALTH_RETRY_DELAY)
+            if self.client.health():
+                return True
+        return False
 
     def _service_installed(self, service_id: str) -> bool:
         return self.client.get_service(service_id).is_installed
@@ -110,6 +135,10 @@ def _service_spec(client: E2EClient, scenario: Scenario) -> dict[str, Any]:
 
 
 def _teardown(ledger: Ledger, scenarios: Sequence[Scenario]) -> list[str]:
+    models = [(s.service_id, s.model_id) for s in scenarios if (s.service_id, s.model_id) in ledger.models]
+    services = [service_id for service_id in _services(scenarios) if service_id in ledger.services]
+    if error := ledger.unreachable(models, services):
+        return [error]
     errors: list[str] = []
     for scenario in scenarios:
         if (scenario.service_id, scenario.model_id) in ledger.models:

@@ -103,17 +103,67 @@ start() {
   echo "DF_E2E_API_KEY=$server_key"
 }
 
+# SIGTERM and wait, rather than `docker stop`: on a timeout Infra is still alive, so the diagnostics can show where its
+# shutdown hangs before it is killed.
+stop_gracefully() {
+  local id="$1" start=$SECONDS
+  local timeout="${E2E_STOP_TIMEOUT:-120}" diagnostics="$LOG_DIR/df-e2e-$id-shutdown-diagnostics.log"
+  docker kill -s TERM "$INFRA" >/dev/null
+  if timeout "$timeout" docker wait "$INFRA" >/dev/null; then
+    STOP_RESULT="upgrade: Infra stopped in $((SECONDS - start))s"
+    echo "$STOP_RESULT" >&2
+    return
+  fi
+
+  STOP_RESULT="upgrade: Infra did not stop within ${timeout}s, diagnostics in $diagnostics"
+  echo "$STOP_RESULT" >&2
+  local processes
+  processes="$(docker top "$INFRA" -eo pid,etime,args 2>&1)" || true
+  local hanging
+  hanging="$(grep -E -- "docker|compose" <<<"$processes" || true)"
+  echo "upgrade: docker commands still running in Infra:${hanging:+$'\n'}${hanging:- none}" >&2
+  shutdown_diagnostics "$processes" >"$diagnostics" 2>&1
+  docker kill "$INFRA" >/dev/null 2>&1 || true
+  docker wait "$INFRA" >/dev/null 2>&1 || true
+}
+
+# A Python image to install py-spy into; the Infra image has no debugging tools.
+PYSPY_IMAGE="${E2E_PYSPY_IMAGE:-python:3.13-slim}"
+PYSPY_VERSION="0.4.1"
+
+# shutdown_diagnostics <docker top output> - best effort: a failing step is noted and the next one still runs.
+shutdown_diagnostics() {
+  echo "== Processes in $INFRA (pid, elapsed, args)"
+  echo "$1"
+  echo
+  echo "== Service containers of the instance"
+  docker ps -a --format '{{.Names}}\t{{.Status}}' | grep -E -- "${SUFFIX}"$'\t' || echo "(none)"
+  echo
+  echo "== Python stack of Infra (py-spy dump of PID 1)"
+  # uvicorn is PID 1: the image's CMD is in exec form.
+  timeout 180 docker run --rm --pid "container:$INFRA" --cap-add SYS_PTRACE "$PYSPY_IMAGE" sh -c \
+    "pip install -q --disable-pip-version-check --root-user-action=ignore py-spy==$PYSPY_VERSION && py-spy dump --pid 1" \
+    || echo "(py-spy dump failed with exit status $?)"
+}
+
 upgrade() {
   local image="$1" id="$2"
   names "$id"
+  if [ "$(docker inspect -f '{{.State.Running}}' "$INFRA")" != "true" ]; then
+    docker logs "$INFRA" >"$LOG_DIR/df-e2e-$id-before-upgrade.log" 2>&1 || true
+    echo "upgrade: Infra is not running ($(docker inspect -f '{{.State.Status}}, exit code {{.State.ExitCode}}' "$INFRA")), its log is in $LOG_DIR/df-e2e-$id-before-upgrade.log" >&2
+    exit 1
+  fi
   local port admin_key server_key
   port="$(host_port)"
   admin_key="$(container_env DF_INFRA_ADMIN_API_KEY)"
   server_key="$(container_env DF_INFRA_API_KEY)"
 
   # A graceful stop, as in production: Infra stops its service containers itself (stop_containers_on_shutdown).
-  docker stop -t 120 "$INFRA" >/dev/null
+  stop_gracefully "$id"
   docker logs "$INFRA" >"$LOG_DIR/df-e2e-$id-before-upgrade.log" 2>&1 || true
+  # pytest captures this script's stderr and shows it only for a failed test, so the log keeps the result too.
+  echo "$STOP_RESULT" >>"$LOG_DIR/df-e2e-$id-before-upgrade.log"
   docker rm "$INFRA" >/dev/null
 
   # Otherwise the new Infra would attach to still-running services and never start a stopped one.
