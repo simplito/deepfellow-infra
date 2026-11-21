@@ -74,7 +74,7 @@ Everything is read from `DF_E2E_*` environment variables. pytest also loads `.te
 | `DF_E2E_LOG_DIR` | — | Where to save the service containers' logs when a scenario fails. CI sets it to the artifacts directory. |
 | `DF_E2E_INSTALL_TIMEOUT` | `1800` | Seconds allowed for one service or model install. |
 | `DF_E2E_INFERENCE_TIMEOUT` | `300` | Seconds allowed for one inference request. |
-| `DF_E2E_READY_TIMEOUT` | `120` | Seconds to wait for `/health` before giving up. |
+| `DF_E2E_READY_TIMEOUT` | `120` | Seconds to wait for `/health` before giving up. After an upgrade, also how long a model may report not installed and how long inference is retried while services start. |
 
 ## Markers
 
@@ -96,17 +96,18 @@ Docker). `stop` removes everything that instance created except pulled images:
 tests/e2e/instance.sh start gitlab2.simplito.com:5050/df/deepfellow-infra:dev mine > /tmp/e2e.env
 set -a; . /tmp/e2e.env; set +a
 
-just test-e2e -m gate                                              # the release gate
+just test-e2e -m gate                                              # the gate subset
 just test-e2e -k rerank-cpu                                        # one scenario
 uv run pytest tests/e2e -v --no-cov -m "cpu and not gate"          # marker expressions need quoting, so call pytest directly
 
 tests/e2e/instance.sh stop mine
 ```
 
-Upgrade test, from a release to `:dev` (with the same image twice it tests a restart):
+Upgrade test, from the latest release to `:dev`, as CI does it (with the same image twice it tests a restart).
+`previous-release.sh` reads local tags, so `git fetch --tags` first:
 
 ```bash
-tests/e2e/instance.sh start gitlab2.simplito.com:5050/df/deepfellow-infra:v0.35.0 mine > /tmp/e2e.env
+tests/e2e/instance.sh start "gitlab2.simplito.com:5050/df/deepfellow-infra:$(tests/e2e/previous-release.sh)" mine > /tmp/e2e.env
 set -a; . /tmp/e2e.env; set +a
 export DF_E2E_UPGRADE_COMMAND="tests/e2e/instance.sh upgrade gitlab2.simplito.com:5050/df/deepfellow-infra:dev mine"
 
@@ -118,6 +119,17 @@ tests/e2e/instance.sh stop mine
 `instance.sh upgrade` stops the Infra container gracefully (Infra stops its services, as in production), saves its log
 to `$E2E_LOG_DIR/df-e2e-<id>-before-upgrade.log`, and starts the new image with the same storage, keys and port. It
 fails if any service container is still running after the old Infra stopped.
+
+The graceful stop prints how long it took and adds that line to the end of the `before-upgrade` log, since pytest
+shows the script's output only for a failed test. If Infra is still running after `E2E_STOP_TIMEOUT` seconds (default 120),
+the script prints the `docker`/`compose` commands still running inside Infra and writes
+`$E2E_LOG_DIR/df-e2e-<id>-shutdown-diagnostics.log` before it kills Infra. The file holds the processes inside Infra
+with their running time, the state of the instance's service containers, and a py-spy stack dump of Infra. For the
+dump the script pulls `python:3.13-slim` (override with `E2E_PYSPY_IMAGE`) and installs py-spy into it. If that fails,
+the file says so and the rest of the diagnostics is still there.
+
+If Infra does not answer at all when a scenario's teardown or the end-of-session sweep runs (for example after a failed
+upgrade), the cleanup reports one error, `<url> is unreachable; not removed: …`, with everything left behind.
 
 `E2E_STORAGE_ROOT` (default `$TMPDIR` or `/tmp`) is where the instance keeps its storage. `stop` saves the Infra
 container's log to `$E2E_LOG_DIR/df-e2e-<id>.log` (default: the storage root) before removing the container.
@@ -161,8 +173,8 @@ Append a `Scenario` to `SCENARIOS` in `scenarios.py`:
 - `api_model`: set this only when the model is served under a different name than `model_id`.
 
 To have the scenario survive an upgrade too, add its id to the `full` set in `UPGRADE_SETS` - once the release the
-nightly upgrade starts from supports it. A set installs each service
-once, so all its scenarios on one service must share the service spec.
+nightly upgrade starts from supports it. A set installs each service once, so all its scenarios on one service must
+share the service spec.
 
 Pin a model that is in the catalog Infra ships (`static/*-min.json`): `test_scenarios.py` fails when a catalog refresh
 drops it. A new service needs a scenario or an entry with a reason in `NOT_COVERED`; `test_coverage.py` checks that
@@ -173,7 +185,9 @@ against the services the target offers, in the nightly run.
 
 ## CI
 
-`.gitlab-ci.yml` defines six jobs in the `e2e` stage. The stage runs after `build` and before `deploy`.
+`.gitlab-ci.yml` defines six jobs in the `e2e` stage. None of them waits for earlier stages (`needs: []`): the release
+and branch jobs build their image on the runner, and the nightly ones pull `main`'s image, retrying while `main`'s push
+pipeline may still be building it.
 
 - **`e2e-release`** and **`e2e-upgrade-release`**: the release gate. Every push to a release branch
   (`release/X.Y.Z`) builds the branch's image on the runner and runs the full matrix on it, then installs the `full`
@@ -193,10 +207,11 @@ against the services the target offers, in the nightly run.
 
 Every job that uses the runner's GPU is in the `e2e-gpu` resource group, so only one runs at a time. Each job starts
 its own instance with `instance.sh start <image> $CI_JOB_ID` and stops it in `after_script`, so it cleans up even on
-failure or cancellation. Each job publishes a JUnit report and the Infra log as artifacts.
+failure or cancellation. Each job publishes a JUnit report and, in `.e2e-run/`, the Infra log, the logs of the service
+containers of a failed scenario, and for the upgrade jobs the old Infra's log and the shutdown diagnostics.
 
-The jobs are created only when the CI/CD variable `DF_E2E_ENABLED` is `true`. Until the runner below exists, they
-would sit pending forever and stall every release.
+The jobs are created only when the CI/CD variable `DF_E2E_ENABLED` is `true`. Without the runner below, they would sit
+pending forever and stall every release, so unset it while the runner is gone.
 
 ### Running the on-demand jobs
 
@@ -223,8 +238,9 @@ All e2e jobs, CPU and GPU, run on one dedicated self-hosted runner. It must have
   job with an empty cache;
 - **Docker**, with the runner user in the `docker` group, and the `docker` CLI;
 - at least **24 GB RAM**, with nothing else using much of it: Stable Diffusion reads its 7 GB model through host
-  memory, and the full upgrade set runs every service at once. That set used about 13 GB on a 24 GB host; with only
-  6 GB of RAM free, Stable Diffusion was killed while loading;
+  memory, and the full upgrade set runs every service at once. Its containers use about 22 GB (Stable Diffusion
+  about 7.5 GB, doc-chunker, vLLM and SGLang about 4 GB each), so a 24 GB host is at its limit and its swap fills up;
+  with only 6 GB of RAM free, Stable Diffusion was killed while loading;
 - an **NVIDIA GPU with at least 16 GB VRAM** (tested on an RTX 5070 Ti 16 GB). vLLM and SGLang models get a fixed
   share of the card (`gpu_memory_utilization` in `scenarios.py`), so on a smaller card the same share may not fit the
   model; the full upgrade set peaked at about 8.3 GB;
