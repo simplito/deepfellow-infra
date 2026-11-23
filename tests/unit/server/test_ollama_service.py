@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from fastapi import HTTPException
-from pydantic import ValidationError
 
 from server.docker import DockerOptions
 from server.models.models import InstallModelIn
@@ -853,19 +852,12 @@ async def test_download_with_ollama_logs_progress_percentage(caplog: pytest.LogC
     assert caplog.text.count("100%") == 1
 
 
-def test_ollama_options_mode_defaults_to_online() -> None:
-    assert OllamaOptions().mode == "online"
-    assert OllamaOptions.model_validate({"mode": ""}).mode == "online"
-    assert OllamaOptions.model_validate({"mode": None}).mode == "online"
+def test_ollama_options_is_online_by_default() -> None:
+    assert OllamaOptions().offline is False
 
 
-def test_ollama_options_mode_accepts_offline() -> None:
-    assert OllamaOptions.model_validate({"mode": "offline"}).mode == "offline"
-
-
-def test_ollama_options_mode_rejects_unknown_value() -> None:
-    with pytest.raises(ValidationError):
-        OllamaOptions.model_validate({"mode": "sideways"})
+def test_ollama_options_without_internet_is_offline() -> None:
+    assert OllamaOptions.model_validate({"container_internet_access": "false"}).offline is True
 
 
 def _ref(model: str) -> OllamaModelRef:
@@ -951,7 +943,7 @@ async def test_download_with_downloader_fails_when_ollama_does_not_see_the_downl
 @pytest.mark.asyncio
 @patch.object(OllamaService, "_download_with_registry_client", new_callable=AsyncMock)
 @patch.object(OllamaService, "_download_with_ollama", new_callable=AsyncMock)
-async def test_download_with_downloader_rejects_other_registry_host_in_offline_mode(
+async def test_download_with_downloader_rejects_other_registry_host_without_internet_access(
     mock_download_with_ollama: AsyncMock, mock_download_with_registry_client: AsyncMock, download_service: OllamaService
 ) -> None:
     with pytest.raises(HTTPException) as exc_info:
@@ -960,7 +952,7 @@ async def test_download_with_downloader_rejects_other_registry_host_in_offline_m
         )
 
     assert exc_info.value.status_code == 400
-    assert "offline mode" in exc_info.value.detail
+    assert "without container internet access" in exc_info.value.detail
     assert mock_download_with_ollama.await_count == 0
     assert mock_download_with_registry_client.await_count == 0
 
@@ -999,28 +991,27 @@ async def test_download_model_or_set_progress_forwards_offline(
     assert mock_download_with_downloader.await_args.args[-1] is offline  # pyright: ignore[reportOptionalMemberAccess]
 
 
-def _install_service(download_service: OllamaService, model: OllamaModel, mode: str) -> InstalledInfo:
+def _install_service(download_service: OllamaService, model: OllamaModel, offline: bool) -> InstalledInfo:
     info = _make_installed_info()
-    info.parsed_options = OllamaOptions(mode=mode)  # pyright: ignore[reportArgumentType]
+    info.parsed_options = OllamaOptions(container_internet_access=not offline)
     download_service.models = {"default": {model.id: model}}
     return info
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "offline"), [("offline", True), ("online", False)])
+@pytest.mark.parametrize("offline", [True, False])
 @patch.object(OllamaService, "_download_model_or_set_progress", new_callable=AsyncMock, side_effect=HTTPException(418))
 @patch.object(OllamaService, "is_model_installed", new_callable=AsyncMock, return_value=False)
 @patch.object(OllamaService, "get_instance_installed_info")
-async def test_install_model_forwards_offline_mode_of_the_instance(
+async def test_install_model_forwards_offline_of_the_instance(
     mock_get_instance_installed_info: MagicMock,
     mock_is_model_installed: AsyncMock,
     mock_download_model_or_set_progress: AsyncMock,
-    mode: str,
     offline: bool,
     download_service: OllamaService,
 ) -> None:
     model = OllamaModel(id="llama3.2", size="2GB", type="llm", hash="h", context=None)
-    mock_get_instance_installed_info.return_value = _install_service(download_service, model, mode)
+    mock_get_instance_installed_info.return_value = _install_service(download_service, model, offline)
 
     promise = await download_service._install_model("default", "llama3.2", InstallModelIn())  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(HTTPException) as exc_info:
@@ -1033,18 +1024,17 @@ async def test_install_model_forwards_offline_mode_of_the_instance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "offline"), [("offline", True), ("online", False)])
+@pytest.mark.parametrize("offline", [True, False])
 @patch.object(OllamaService, "_download_model_or_set_progress", new_callable=AsyncMock, side_effect=HTTPException(418))
 @patch.object(OllamaService, "is_model_installed", new_callable=AsyncMock, return_value=False)
-async def test_install_from_modelfile_forwards_offline_mode_of_the_instance(
+async def test_install_from_modelfile_forwards_offline_of_the_instance(
     mock_is_model_installed: AsyncMock,
     mock_download_model_or_set_progress: AsyncMock,
-    mode: str,
     offline: bool,
     download_service: OllamaService,
 ) -> None:
     model = OllamaModel(id="my-llama", size="2GB", type="llm", hash="h", context=None)
-    info = _install_service(download_service, model, mode)
+    info = _install_service(download_service, model, offline)
 
     with pytest.raises(HTTPException) as exc_info:
         await download_service._install_from_modelfile(  # pyright: ignore[reportPrivateUsage]
@@ -1175,11 +1165,11 @@ async def test_download_with_registry_client_without_known_size_still_ends_at_on
     assert [emit_call.args[0]["value"] for emit_call in stream.emit.call_args_list] == [0, 1]
 
 
-@pytest.mark.parametrize("mode", ["online", "offline"])
-def test_build_env_vars_leaves_ollama_blob_pruning_enabled(mode: str) -> None:
+@pytest.mark.parametrize("internet_access", [True, False])
+def test_build_env_vars_leaves_ollama_blob_pruning_enabled(internet_access: bool) -> None:
     svc = _make_service()
 
-    envs = svc._build_env_vars(OllamaOptions(mode=mode), [])  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    envs = svc._build_env_vars(OllamaOptions(container_internet_access=internet_access), [])  # pyright: ignore[reportPrivateUsage]
 
     assert "OLLAMA_NOPRUNE" not in envs
 

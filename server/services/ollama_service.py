@@ -11,7 +11,7 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 import aiofiles
 import aiohttp
 from fastapi import HTTPException
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints
 
 from server.applicationcontext import get_base_url
 from server.config import get_main_dir
@@ -51,7 +51,15 @@ from server.models.services import (
     ServiceSpecification,
     UninstallServiceIn,
 )
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+)
 from server.utils.core import (
     CommandFailedError,
     DownloadedPacket,
@@ -252,13 +260,17 @@ class OllamaOptions(BaseModel):
     max_loaded_models: int | None = None  # 1
     kv_cache_type: str = ""  # f16
     context_length: int | None = None  # 4096
-    mode: Literal["online", "offline"] = "online"
+    container_internet_access: ContainerInternetAccess = True
+    mode: str | None = None  # removed option; only a saved `offline` still matters, see `offline`
 
-    @field_validator("mode", mode="before")
-    @classmethod
-    def _blank_mode_is_online(cls, value: object) -> object:
-        # An unset option arrives as None or a blank string from the form.
-        return "online" if value is None or value == "" else value
+    @property
+    def offline(self) -> bool:
+        """Return True when Infra has to download the models: the container has no internet, or it was saved with `mode: offline`.
+
+        The second case keeps an upgraded instance without DF_DOCKER_SUBNET working: its container keeps internet access,
+        but it was set up offline because only Infra could reach the registry.
+        """
+        return not self.container_internet_access or self.mode == "offline"
 
 
 class OllamaModelOptions(BaseModel):
@@ -364,8 +376,14 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
     _warmth_poll_tasks: dict[str, asyncio.Task[None]]
     _ps_query_failing: set[str]
     _blob_locks: BlobLocks
-    _legacy_spec_fields = frozenset({"gpu"})
+    _legacy_spec_fields = frozenset({"gpu", "mode"})
+    _legacy_internet_access_field = "mode"
     _rejects_unknown_spec_fields = True
+    _container_internet_access_default = False
+
+    def _legacy_container_internet_access(self, spec: Mapping[str, Any]) -> bool | None:
+        """Map the removed `mode` to the option: `offline` -> False, `online` -> True, so an old client or saved config keeps its intent."""
+        return {"offline": False, "online": True}.get(str(spec.get("mode")))
 
     @property
     def _supported_gpus(self) -> list[GpuInfo]:
@@ -483,16 +501,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                     description="Default context length (OLLAMA_CONTEXT_LENGTH)",
                     required=False,
                 ),
-                ServiceField(
-                    type="oneof",
-                    name="mode",
-                    description="online: the Ollama container pulls models itself. "
-                    "offline: Infra downloads models from the Ollama registry, so the container does not need to reach it; "
-                    "other registries (for example hf.co) are rejected, models with a direct download URL still work",
-                    required=False,
-                    default="online",
-                    values=["online", "offline"],
-                ),
+                container_internet_access_field(default=self._internet_access_field_default()),
                 ServiceField(
                     type="docker-tags",
                     name="image_version",
@@ -761,6 +770,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         image_version = options.spec.get("image_version")
         image = self._get_image(image_version)
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -783,6 +793,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                 env_vars=envs,
                 restart="unless-stopped",
                 subnet=subnet,
+                internet_access=parsed_options.container_internet_access,
                 healthcheck={
                     "test": "ollama --version && ollama ps || exit 1",
                     "interval": "10s",
@@ -1412,8 +1423,9 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         if (ref := parse_model_ref(model_url)) is None:
             raise HTTPException(
                 status_code=400,
-                detail=f"Model {model_url!r} cannot be installed in offline mode: only models from the Ollama registry "
-                "(registry.ollama.ai) are downloaded by Infra. Use an online instance or a model with a downloadable file.",
+                detail=f"Model {model_url!r} cannot be installed without container internet access: only models from the Ollama registry "
+                "(registry.ollama.ai) are downloaded by Infra. Use an instance with container_internet_access enabled, "
+                "or a model with a downloadable file.",
             )
         await self._ensure_model_store_writable(ref, info)
         await self._download_with_registry_client(stream, ref, model_size)
@@ -1605,7 +1617,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                                 model.size,
                                 0,
                                 1,
-                                offline=instance_info.parsed_options.mode == "offline",
+                                offline=instance_info.parsed_options.offline,
                                 info=instance_info,
                             )
             modelfile_path = await self.save_modelfile(model_id, instance_info.instance_name, modelfile.render())
@@ -1739,7 +1751,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                             model.id,
                             model.id,
                             model.size,
-                            offline=info.parsed_options.mode == "offline",
+                            offline=info.parsed_options.offline,
                             info=info,
                         )
 

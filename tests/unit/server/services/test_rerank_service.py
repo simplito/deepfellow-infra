@@ -1395,6 +1395,34 @@ async def test_container_name_survives_suffix_change_across_save_and_reload(deps
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("choice", "offline"), [("false", True), ("true", False)])
+async def test_install_instance_without_container_internet_makes_huggingface_hub_offline(
+    svc: RerankService, deps: dict[str, Any], choice: str, offline: bool
+) -> None:
+    deps["docker_service"].get_docker_subnet.return_value = "my-net"
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+    deps["docker_service"].get_docker_container_name.return_value = "df-rerank"
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(-1, True, False))
+    deps["docker_service"].get_container_host.return_value = "df-rerank"
+    deps["docker_service"].get_container_port.return_value = 8089
+
+    with (
+        patch.object(svc, "_download_image_or_set_progress", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "_verify_docker_image", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "get_specified_hardware_parts", return_value=[]),
+        patch("server.services.rerank_service.get_base_url", return_value="http://df-rerank:8089"),
+    ):
+        promise = await svc._install_instance(  # pyright: ignore[reportPrivateUsage]
+            "default", InstallServiceIn(spec={"container_internet_access": choice})
+        )
+        await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert docker_options.internet_access is (choice == "true")
+    assert ("HF_HUB_OFFLINE" in docker_options.env_vars) is offline
+
+
+@pytest.mark.asyncio
 async def test_download_model_reports_the_catalog_size_as_total(svc: RerankService) -> None:
     model_id = next(iter(_const.models))
     model = _const.models[model_id].model_copy(update={"size": "100MB"})

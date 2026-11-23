@@ -10,6 +10,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import uuid
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import suppress
@@ -19,6 +20,7 @@ from typing import Any, NotRequired, TypedDict, cast
 
 import yaml
 from aiodocker import Docker, DockerError
+from aiodocker.networks import DockerNetwork
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -73,6 +75,35 @@ _GPU_TOOLKIT_PATTERNS = (
 
 # The image needs a newer CUDA than the host driver supports (container toolkit; CUDA runtime, PyTorch).
 _CUDA_REQUIREMENT_RE = re.compile(r"unsatisfied condition: cuda>=(\d+\.\d+)")
+#: First docker release supporting the bridge `gateway_mode_*=isolated` network option.
+_MIN_GATEWAY_ISOLATION_VERSION = (28, 0)
+_GATEWAY_MODE_IPV4_OPTION = "com.docker.network.bridge.gateway_mode_ipv4"
+_GATEWAY_MODE_IPV6_OPTION = "com.docker.network.bridge.gateway_mode_ipv6"
+
+
+def _format_version(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
+#: First patched release of each docker line for CVE-2024-29018 (the internal DNS resolver forwards a container's queries to
+#: external nameservers even on an `internal` network, so data can leak out through DNS); every line not listed below is unpatched.
+_DNS_LEAK_FIXED_VERSIONS = ((23, 0, 11), (25, 0, 5), (26, 0, 0))
+_DNS_LEAK_WARNING = (
+    "Docker {found} is affected by CVE-2024-29018: its internal DNS resolver forwards queries of a container on an isolated network "
+    "to external nameservers, so a container can still leak data through DNS. Upgrade Docker to 26.0.0 or newer "
+    "(or 25.0.5 / 23.0.11), or don't run untrusted containers without internet access."
+)
+
+
+def _is_vulnerable_to_internal_dns_leak(version: tuple[int, ...]) -> bool:
+    """Return True for a docker version older than the fix of its line for CVE-2024-29018."""
+    padded = (*version, 0, 0, 0)[:3]
+    for fixed in _DNS_LEAK_FIXED_VERSIONS:
+        if padded[0] == fixed[0]:
+            return padded < fixed
+    return padded[0] < 26
+
+
 _CUDA_DRIVER_TOO_OLD = ("cuda driver version is insufficient", "the nvidia driver on your system is too old")
 
 # Substrings that indicate the GPU driver itself has failed.
@@ -295,6 +326,7 @@ class DockerOptions:
         healthcheck: dict[str, str] | None = None,
         user: str | None = None,
         subnet: str | None = None,
+        internet_access: bool = True,
     ):
         self.name = name
         self.image = image
@@ -312,6 +344,7 @@ class DockerOptions:
         self.healthcheck = healthcheck
         self.user = user
         self.subnet = subnet
+        self.internet_access = internet_access
 
     @property
     def env_vars(self) -> dict[str, str]:
@@ -594,7 +627,9 @@ def _container_gpu_matches(host_config: dict[str, Any], hardware: Sequence[Hardw
     return expects_intel == has_intel_device
 
 
-def _matches_for_adoption(inspect_data: dict[str, Any], options: DockerOptions, expected_image_id: str) -> int | None:  # noqa: C901
+def _matches_for_adoption(  # noqa: C901
+    inspect_data: dict[str, Any], options: DockerOptions, expected_image_id: str, network: str | None = None
+) -> int | None:
     """Return the port to reuse if *inspect_data* is a confident match for *options*, else None.
 
     A confident match requires: the live container's resolved image ID (top-level Image, a sha256
@@ -611,9 +646,10 @@ def _matches_for_adoption(inspect_data: dict[str, Any], options: DockerOptions, 
     counterparts — otherwise a container built under a stale config could get adopted while still
     running as the wrong user or with the wrong shared-memory size; the live GPU device reservations
     match options.hardware (see _container_gpu_matches) — otherwise a container already holding VRAM
-    on the wrong GPU could get silently adopted; and either the container is attached to options.subnet
-    (subnet mode) or options.image_port is published to the host (otherwise). In subnet mode the port
-    isn't used, so -1 is returned as a placeholder instead of None (which signals "no match").
+    on the wrong GPU could get silently adopted; and either the container is attached to *network* (in subnet
+    mode: options.subnet, or its isolated twin when internet access is off; defaults to options.subnet) or
+    options.image_port is published to the host (otherwise). In subnet mode the port isn't used, so -1 is
+    returned as a placeholder instead of None (which signals "no match").
 
     options.ulimits is intentionally not compared: generate_docker_compose_content never actually
     writes it into the compose file, so there is nothing on the live container to compare it against.
@@ -647,7 +683,11 @@ def _matches_for_adoption(inspect_data: dict[str, Any], options: DockerOptions, 
         return None
 
     if options.subnet:
-        if not _container_attached_to_network(network_settings.get("Networks"), options.subnet):
+        networks = network_settings.get("Networks")
+        if not _container_attached_to_network(networks, network or options.subnet):
+            return None
+        if not options.internet_access and set(networks or {}) != {network}:
+            # Isolation was requested: a container that also sits on another network may still reach the internet.
             return None
         return -1
     return _extract_published_host_port(network_settings.get("Ports"), options.image_port)
@@ -677,6 +717,7 @@ class DockerService:
         self.architecture = architecture
         self.host_platform = host_platform
         self.auths = get_docker_auths()
+        self._isolated_network_locks: dict[str, asyncio.Lock] = {}
 
     def calculate_total_layer_size(self, manifest: dict[str, Any]) -> int:
         """Parse an docker image manifest and calculates the total size.
@@ -1262,15 +1303,16 @@ class DockerService:
                 gids.discard("0")
                 if gids:
                     service["group_add"] = sorted(gids)
-        if options.subnet:
-            service["networks"] = [options.subnet]
+        network = self.get_container_network(options)
+        if network:
+            service["networks"] = [network]
         services = {options.service_name: service}
         project_name = self.get_compose_project_name(options)
         docker_compose_content: DockerComposeContent = (
             {"name": project_name, "services": services} if project_name else {"services": services}
         )
-        if options.subnet:
-            docker_compose_content["networks"] = {options.subnet: {"external": True}}
+        if network:
+            docker_compose_content["networks"] = {network: {"external": True}}
         return docker_compose_content
 
     async def has_docker_compose_difference(self, docker_compose_file_path: Path, options: DockerOptions) -> tuple[bool, int | None]:
@@ -1426,7 +1468,7 @@ class DockerService:
         expected_image_id = await self._resolve_image_id_for_adoption(options.image)
         if expected_image_id is None:
             return None
-        port = _matches_for_adoption(inspect_data, options, expected_image_id)
+        port = _matches_for_adoption(inspect_data, options, expected_image_id, self.get_container_network(options))
         if port is not None:
             logger.info("Adopting pre-existing container %r for service %r (image=%r)", options.container_name, options.name, options.image)
         else:
@@ -1625,6 +1667,7 @@ class DockerService:
 
     async def _install_and_run_docker(self, options: DockerOptions) -> tuple[int, bool, bool]:
         compose_path = self.get_docker_compose_file_path(options.name)
+        await self._prepare_container_network(options)
         is_running = await self.is_docker_compose_running(compose_path, options.service_name)
         has_difference, port = await self.has_docker_compose_difference(compose_path, options)
         if has_difference and self._compose_project_changed(compose_path, options):
@@ -1757,6 +1800,208 @@ class DockerService:
         if container_name is None:
             return None
         return re.sub(r"[^a-z0-9_-]", "_", (self.config.compose_prefix + container_name).lower())
+
+    def get_isolated_network_name(self, subnet: str) -> str:
+        """Return the name of the internal (no-egress) network paired with *subnet*.
+
+        Deliberately independent of container_name_suffix: container names are pinned, so a live suffix change must
+        not move installed containers to a differently named network (which would recreate them).
+        """
+        return f"{subnet}-isolated"
+
+    def get_container_network(self, options: DockerOptions) -> str | None:
+        """Return the docker network a container is attached to: None without docker_subnet, else the subnet or its isolated twin."""
+        if not options.subnet:
+            return None
+        return options.subnet if options.internet_access else self.get_isolated_network_name(options.subnet)
+
+    async def _prepare_container_network(self, options: DockerOptions) -> None:
+        """Make sure the network of a container without internet access exists and DF Infra is attached to it.
+
+        Raises AppError without a subnet: published ports are not forwarded for containers on an internal network.
+        """
+        if options.internet_access:
+            return
+        if not options.subnet:
+            msg = (
+                f"Container {options.name!r} cannot be installed without internet access: it requires DF_DOCKER_SUBNET "
+                "(DeepFellow Infra running in a docker container)"
+            )
+            raise AppError(msg)
+        await self.ensure_isolated_network(options.subnet)
+
+    async def get_server_version(self) -> tuple[int, ...] | None:
+        """Return the docker daemon's version as a tuple (e.g. (28, 0, 1)), or None when it cannot be determined."""
+        try:
+            async with Docker() as docker:
+                raw = str((await docker.version()).get("Version", ""))
+        except Exception:
+            logger.warning("Could not read the docker daemon version", exc_info=True)
+            return None
+        match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", raw)
+        return tuple(int(part or 0) for part in match.groups()) if match else None
+
+    async def get_isolation_warnings(self) -> list[str]:
+        """Return warnings about running containers without internet access on this docker daemon.
+
+        An existing isolated network is judged by its own gateway mode (it is only set when the network is created,
+        so a network made on an older daemon stays reachable from the host after a docker upgrade). Without one, the
+        network will be created by the next install, so the daemon version decides.
+        """
+        existing = await self._get_existing_isolated_network_details()
+        if existing is not None:
+            if existing.get("Options", {}).get(_GATEWAY_MODE_IPV4_OPTION) == "isolated":
+                return []
+            return [
+                f"The docker network {existing.get('Name')!r} was created without gateway isolation (e.g. on a docker version older than "
+                f"{_format_version(_MIN_GATEWAY_ISOLATION_VERSION)}), so a container on it can still reach services listening on all "
+                "addresses of the host (e.g. SSH, a proxy or DNS server) through the network gateway. Once no container uses it, "
+                "disconnect DeepFellow Infra from the network and remove it (`docker network disconnect` then `docker network rm`), "
+                "so it is recreated isolated, or don't leave such services open on the host."
+            ]
+        version = await self.get_server_version()
+        if version is not None and version >= _MIN_GATEWAY_ISOLATION_VERSION:
+            return []
+        found = _format_version(version) if version else "unknown"
+        warnings = [
+            f"Docker {_format_version(_MIN_GATEWAY_ISOLATION_VERSION)}+ is required to fully isolate a container (detected: {found}). "
+            "On this version the container has no route to the internet, but it can still reach services listening on all addresses "
+            "of the host (e.g. SSH, a proxy or DNS server) through the network gateway. Don't leave such services open on the host, "
+            "or upgrade Docker."
+        ]
+        if version is not None and _is_vulnerable_to_internal_dns_leak(version):
+            warnings.append(_DNS_LEAK_WARNING.format(found=found))
+        return warnings
+
+    async def _get_existing_isolated_network_details(self) -> dict[str, Any] | None:
+        """Return the inspect data of the isolated network, or None if there is none (or it can't be read)."""
+        subnet = self.get_docker_subnet()
+        if not subnet:
+            return None
+        name = self.get_isolated_network_name(subnet)
+        try:
+            async with Docker() as docker:
+                network = await docker.networks.get(name)
+                return await network.show()
+        except DockerError as e:
+            if e.status != 404:
+                logger.warning(f"Could not inspect docker network {name!r}", exc_info=True)
+            return None
+        except Exception:
+            logger.warning(f"Could not inspect docker network {name!r}", exc_info=True)
+            return None
+
+    async def _create_gateway_isolated_network(self, docker: Docker, config: dict[str, Any]) -> DockerNetwork:
+        """Create the network without a gateway address on the host side, so the container cannot reach the host's own services.
+
+        The daemon version check is only a hint, so a daemon that rejects the IPv6 option (e.g. IPv6 disabled) is retried
+        with the IPv4 option alone. Never silently creates the network without the isolation: when the daemon rejects it
+        too, or fails for another reason, the install fails, instead of exposing the host to every container on the network.
+        """
+        ipv4 = {_GATEWAY_MODE_IPV4_OPTION: "isolated"}
+        for options in ({**ipv4, _GATEWAY_MODE_IPV6_OPTION: "isolated"}, ipv4):
+            try:
+                return await docker.networks.create({**config, "Options": options})
+            except DockerError as e:
+                if e.status != 400:
+                    raise
+                logger.warning(f"Docker rejected gateway isolation options {sorted(options)} for network {config['Name']!r}: {e.message}")
+        msg = (
+            f"Docker rejected the gateway isolation of the network {config['Name']!r}, so it was not created: a container on it would "
+            "reach services listening on all addresses of the host (e.g. SSH, a proxy or DNS server). Upgrade Docker, or create "
+            f"the internal network {config['Name']!r} manually (the installation then warns about the missing isolation)."
+        )
+        raise AppError(msg)
+
+    async def ensure_isolated_network(self, subnet: str) -> str:
+        """Create the internal network paired with *subnet* if missing and attach DF Infra to it. Idempotent."""
+        name = self.get_isolated_network_name(subnet)
+        # Serialized per name, so concurrent installs don't race to create the same network.
+        async with self._isolated_network_locks.setdefault(name, asyncio.Lock()), Docker() as docker:
+            network = await self._get_isolated_network(docker, name)
+            if network is None:
+                try:
+                    config: dict[str, Any] = {"Name": name, "Driver": "bridge", "Internal": True, "CheckDuplicate": True}
+                    version = await self.get_server_version()
+                    if version is not None and version >= _MIN_GATEWAY_ISOLATION_VERSION:
+                        network = await self._create_gateway_isolated_network(docker, config)
+                    else:
+                        network = await docker.networks.create(config)
+                except DockerError as e:
+                    # Another DF Infra process (or an older daemon without strict duplicate checks) created it first.
+                    if e.status != 409:
+                        raise
+                    network = await self._get_isolated_network(docker, name)
+                    if network is None:
+                        raise
+            await self._connect_infra_to_network(docker, network, subnet)
+        return name
+
+    @staticmethod
+    async def _get_isolated_network(docker: Docker, name: str) -> DockerNetwork | None:
+        """Return the existing isolated network *name* (checked to be internal), or None if there is none."""
+        try:
+            network = await docker.networks.get(name)
+            details = await network.show()
+        except DockerError as e:
+            if e.status == 404:
+                return None
+            raise
+        if not details.get("Internal"):
+            msg = f"Docker network {name!r} exists but is not internal, so it cannot isolate containers from the internet"
+            raise AppError(msg)
+        return network
+
+    async def reconnect_to_isolated_network(self) -> None:
+        """Re-attach DF Infra to its isolated network, if there is one (raises AppError if it is not internal).
+
+        The attachment is lost whenever the DF Infra container is recreated (update, restart by the CLI), and the
+        containers on that network would be unreachable until it is restored.
+        """
+        subnet = self.get_docker_subnet()
+        if not subnet:
+            return
+        name = self.get_isolated_network_name(subnet)
+        async with Docker() as docker:
+            network = await self._get_isolated_network(docker, name)
+            if network is None:
+                return
+            await self._connect_infra_to_network(docker, network, subnet)
+
+    @staticmethod
+    async def _get_infra_aliases(docker: Docker, hostname: str, subnet: str) -> list[str]:
+        """Return the DNS aliases DF Infra has on *subnet* (e.g. the compose service name `infra`), without its own ID.
+
+        Aliases belong to one network endpoint, so they must be repeated when attaching Infra to another network,
+        or containers there cannot resolve Infra by the name they are configured with.
+        """
+        try:
+            details = await docker.containers.container(hostname).show()
+        except DockerError as e:
+            logger.warning("Could not read DF Infra's network aliases on %r (%s); attaching it without them", subnet, e)
+            return []
+        endpoint = (details.get("NetworkSettings", {}).get("Networks") or {}).get(subnet) or {}
+        return [alias for alias in endpoint.get("Aliases") or [] if alias != hostname and not hostname.startswith(alias)]
+
+    @staticmethod
+    async def _connect_infra_to_network(docker: Docker, network: DockerNetwork, subnet: str) -> None:
+        """Attach this (containerized) DF Infra to *network*, keeping its aliases from *subnet*; already being attached is fine."""
+        hostname = socket.gethostname()
+        config: dict[str, Any] = {"Container": hostname}
+        if aliases := await DockerService._get_infra_aliases(docker, hostname, subnet):
+            config["EndpointConfig"] = {"Aliases": aliases}
+        try:
+            await network.connect(config)
+        except DockerError as e:
+            if e.status == 403 and "already exists" in str(e.message):
+                return
+            if e.status == 404:
+                msg = (
+                    f"Cannot attach DeepFellow Infra to the isolated network: no container {hostname!r} found. "
+                    "DF Infra must run in a docker container that keeps its default hostname (the container ID)"
+                )
+                raise AppError(msg) from e
+            raise
 
     def get_docker_subnet(self) -> str | None:
         """Return docker subnet name or None if it is not set."""

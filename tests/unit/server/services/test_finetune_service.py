@@ -829,3 +829,44 @@ async def test_load_service_warns_when_registration_id_backfill_fails(svc: Finet
     assert warning.kwargs["instance"] == "default"
     assert "X-DF-Route" in warning.args[1]
     assert "disk full" in warning.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignore_warnings", [False, True])
+async def test_isolating_finetune_is_rejected_because_it_downloads_models_itself(
+    svc: FinetuneService, deps: dict[str, Any], ignore_warnings: bool
+) -> None:
+    """ignore_warnings can't bypass it: the container would be healthy but every job on an uncached model would fail."""
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+
+    with pytest.raises(HTTPException) as exc:
+        await svc._verify_container_isolation(False, ignore_warnings)  # pyright: ignore[reportPrivateUsage]
+
+    assert exc.value.status_code == 400
+    assert "Hugging Face" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_finetune_with_internet_access_is_not_warned_about_the_internet(svc: FinetuneService, deps: dict[str, Any]) -> None:
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["old docker"])
+
+    await svc._verify_container_isolation(True, False)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_update_instance_rejects_isolation_before_uninstalling(svc: FinetuneService, deps: dict[str, Any]) -> None:
+    """The isolation warning must come while the container still runs, not after the update has torn it down."""
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+    installed = _make_installed_info()
+    svc.instances_info["default"].installed = installed
+
+    with (
+        patch.object(svc, "_uninstall_instance", new_callable=AsyncMock) as mock_uninstall_instance,  # pyright: ignore[reportPrivateUsage]
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await svc.update_instance("default", InstallServiceIn(spec={"container_internet_access": False}))
+
+    assert exc_info.value.status_code == 400
+    assert "Hugging Face" in str(exc_info.value.detail)
+    assert mock_uninstall_instance.call_count == 0
+    assert svc.instances_info["default"].installed is installed

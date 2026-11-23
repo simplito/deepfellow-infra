@@ -49,7 +49,15 @@ from server.models.services import (
     UninstallServiceIn,
 )
 from server.serviceprovider import ServiceRawConfig
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig
+from server.services.base2_service import (
+    CONTAINER_INTERNET_ACCESS,
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    container_internet_access_field,
+)
 from server.services_manager import ServicesManager
 from server.utils.core import PromiseWithProgress, Stream, StreamChunk, StreamChunkProgress, Utils, try_parse_pydantic
 
@@ -59,6 +67,7 @@ _FINETUNE_IMAGE = f"hub.simplito.com/deepfellow/{_FINETUNE_MODEL_ID}:0.0.20"
 
 class FinetuneOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
     prefix: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]+$")] = _FINETUNE_MODEL_ID
     proxy_timeout_seconds: Annotated[int, Field(gt=0)] | None = None
 
@@ -99,6 +108,8 @@ class FinetuneAdapterListOut(BaseModel):
 
 
 class FinetuneService(Base2Service[InstalledInfo, DownloadedInfo]):
+    _container_internet_access_default = True
+
     # Registration id the next `_install_instance` re-registers the instance under. Set from the persisted
     # config on load, and by `_uninstall_instance` so update and its rollback (which bypass `install_instance`)
     # keep the id. A user install on a free instance drops it, so a fresh install gets a new id; one on a busy instance leaves it.
@@ -135,6 +146,21 @@ class FinetuneService(Base2Service[InstalledInfo, DownloadedInfo]):
         except BaseException:
             self._pinned_registration_ids.pop(instance, None)
             raise
+
+    async def _verify_container_isolation(self, internet_access: bool, ignore_warning: bool) -> None:  # noqa: ARG002
+        """Reject (HTTP 400, not skippable with ignore_warnings) a Finetune container without internet access.
+
+        The container downloads base models from HuggingFace itself while a job runs, and there is no Infra-side
+        download for it yet (unlike the other services), so without internet every job on an uncached model fails.
+        Drop this override once Infra downloads the base models.
+        """
+        if not internet_access:
+            raise HTTPException(
+                400,
+                f"{CONTAINER_INTERNET_ACCESS} must be true for Finetune: its container downloads base models from Hugging Face itself, "
+                "so without internet access fine-tuning jobs fail. Leave it on "
+                "until Infra downloads the base models for Finetune.",
+            )
 
     async def load_service(self, config: ServiceRawConfig) -> None:
         """Load service using the config, ignoring any persisted per-model entries.
@@ -186,6 +212,7 @@ class FinetuneService(Base2Service[InstalledInfo, DownloadedInfo]):
                 ),
             ]
         )
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def get_custom_model_spec(self) -> CustomModelSpecification | None:
@@ -281,6 +308,7 @@ class FinetuneService(Base2Service[InstalledInfo, DownloadedInfo]):
         pinned_registration_id = self._pinned_registration_ids.get(instance) or str(uuid.uuid4())
         image = _FINETUNE_IMAGE
         await self._verify_docker_image(image, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             self.service_downloaded = True
@@ -313,6 +341,7 @@ class FinetuneService(Base2Service[InstalledInfo, DownloadedInfo]):
                 ],
                 hardware=hardware_parts,
                 subnet=subnet,
+                internet_access=parsed_options.container_internet_access,
                 # The image runs as uid 1000 by default; run as infra's own user instead so the container
                 # can write the bind-mounted dirs infra creates (and infra can delete what it writes)
                 user=await self.docker_service.get_user_for_docker(),

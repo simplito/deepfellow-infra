@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from server.docker import DockerOptions
 from server.models.models import InstallModelIn, ListModelsFilters, UninstallModelIn
 from server.models.services import InstallServiceIn, UninstallServiceIn
-from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig, restoring_saved_install
 from server.services.ollama_service import (
     DownloadedInfo,
     InstalledInfo,
@@ -4140,3 +4140,156 @@ async def test_install_model_registers_custom_decision_model_under_systemone(
     assert svc.models["default"]["my-decider"].type == "decision"
     assert deps["endpoint_registry"].register_systemone_as_proxy.call_count == 1
     assert deps["endpoint_registry"].register_systemone_as_proxy.call_args.kwargs["model"] == "my-decider"
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, True), ("", True), ("true", True), ("false", False), (False, False)])
+def test_ollama_options_parse_container_internet_access(value: Any, expected: bool) -> None:
+    assert OllamaOptions.model_validate({"container_internet_access": value}).container_internet_access is expected
+
+
+def test_spec_has_no_mode_field(svc: OllamaService) -> None:
+    assert "mode" not in {f.name for f in svc.get_spec().fields}
+
+
+def test_spec_offers_container_internet_access_off_by_default(svc: OllamaService) -> None:
+    field = next(f for f in svc.get_spec().fields if f.name == "container_internet_access")
+
+    assert field.type == "bool"
+    assert field.default == "false"
+
+
+def test_fresh_install_without_choice_gets_isolation_by_default(svc: OllamaService) -> None:
+    options = svc._with_internet_access_default(InstallServiceIn(spec={}), restored=False)  # pyright: ignore[reportPrivateUsage]
+
+    assert options.spec["container_internet_access"] is False
+
+
+def test_restored_install_without_choice_keeps_internet(svc: OllamaService) -> None:
+    """An installation saved before the option existed must not be isolated by a later default."""
+    options = svc._with_internet_access_default(InstallServiceIn(spec={}), restored=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert options.spec["container_internet_access"] is True
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_explicit_internet_access_choice_is_kept(svc: OllamaService, restored: bool) -> None:
+    options = svc._with_internet_access_default(  # pyright: ignore[reportPrivateUsage]
+        InstallServiceIn(spec={"container_internet_access": "true"}), restored=restored
+    )
+
+    assert options.spec["container_internet_access"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_install_instance_passes_internet_access_choice_to_docker(svc: OllamaService, deps: dict[str, Any]) -> None:
+    deps["docker_service"].get_docker_subnet.return_value = "my-net"
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+    deps["docker_service"].get_docker_container_name.return_value = "df-ollama"
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(-1, True, False))
+    deps["docker_service"].get_container_host.return_value = "df-ollama"
+    deps["docker_service"].get_container_port.return_value = 11434
+
+    with (
+        patch.object(svc, "_download_image_or_set_progress", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "_verify_docker_image", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "get_specified_hardware_parts", return_value=[]),
+    ):
+        promise = await svc._install_instance(  # pyright: ignore[reportPrivateUsage]
+            "default", InstallServiceIn(spec={"container_internet_access": "false"})
+        )
+        info = await promise.wait()
+
+    assert deps["docker_service"].install_and_run_docker.call_args.args[0].internet_access is False
+    assert info.parsed_options.offline is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("subnet", "expected"), [("my-net", False), (None, True)])
+async def test_install_instance_restores_a_saved_offline_instance_through_the_whole_flow(
+    svc: OllamaService, deps: dict[str, Any], subnet: str | None, expected: bool
+) -> None:
+    """A saved `mode: offline` spec passes the unknown-field check and is restored isolated (or with internet without a subnet)."""
+    deps["docker_service"].get_docker_subnet.return_value = subnet
+    seen: dict[str, Any] = {}
+
+    async def fake_install(instance: str, options: InstallServiceIn, container_name: str | None = None) -> Any:
+        seen["options"] = options
+        seen["restoring"] = restoring_saved_install.get()
+        return MagicMock()
+
+    saved = InstanceConfig(options=InstallServiceIn(spec={"mode": "offline"}))
+
+    with (
+        patch.object(svc, "_install_instance", side_effect=fake_install),
+        patch.object(svc, "_save", new_callable=AsyncMock),
+    ):
+        await svc.install_instance("default", InstallServiceIn(spec={"mode": "offline"}), instance_config=saved)
+
+    assert seen["restoring"] is True
+    assert seen["options"].spec["container_internet_access"] is expected
+
+
+@pytest.mark.parametrize(("subnet", "expected"), [("my-net", False), (None, None)])
+def test_fresh_install_with_removed_mode_offline_is_isolated_or_rejected(
+    svc: OllamaService, deps: dict[str, Any], subnet: str | None, expected: bool | None
+) -> None:
+    """`mode: offline` sent through the API isolates the container, or is rejected without a subnet instead of silently keeping internet."""
+    deps["docker_service"].get_docker_subnet.return_value = subnet
+    options = InstallServiceIn(spec={"mode": "offline"})
+
+    if expected is None:
+        with pytest.raises(HTTPException, match="DF_DOCKER_SUBNET") as exc:
+            svc._with_internet_access_default(options, restored=False)  # pyright: ignore[reportPrivateUsage]
+        assert exc.value.status_code == 400
+    else:
+        result = svc._with_internet_access_default(options, restored=False)  # pyright: ignore[reportPrivateUsage]
+        assert result.spec["container_internet_access"] is expected
+
+
+@pytest.mark.parametrize(
+    ("spec", "subnet", "rejects"),
+    [
+        ({"container_internet_access": "false"}, None, True),
+        ({"container_internet_access": "false"}, "my-net", False),
+        ({"container_internet_access": "true"}, None, False),
+        ({}, None, False),  # saved before the option existed: the container has internet access
+    ],
+)
+def test_rejects_disabling_internet_access_without_subnet(
+    svc: OllamaService, deps: dict[str, Any], spec: dict[str, str], subnet: str | None, rejects: bool
+) -> None:
+    deps["docker_service"].get_docker_subnet.return_value = subnet
+
+    if rejects:
+        with pytest.raises(HTTPException, match="DF_DOCKER_SUBNET") as exc:
+            svc._validate_container_internet_access(spec)  # pyright: ignore[reportPrivateUsage]
+        assert exc.value.status_code == 400
+    else:
+        svc._validate_container_internet_access(spec)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("new_spec", "previous_spec", "expected"),
+    [
+        ({}, {"container_internet_access": False}, False),
+        ({"container_internet_access": ""}, {"container_internet_access": False}, False),
+        ({}, {"container_internet_access": True}, True),
+        ({"container_internet_access": True}, {"container_internet_access": False}, True),
+        ({}, {}, None),
+    ],
+)
+def test_update_without_choice_keeps_the_installed_internet_access(
+    svc: OllamaService, new_spec: dict[str, Any], previous_spec: dict[str, Any], expected: bool | None
+) -> None:
+    options = svc._with_previous_internet_access(  # pyright: ignore[reportPrivateUsage]
+        InstallServiceIn(spec=new_spec), InstallServiceIn(spec=previous_spec)
+    )
+
+    assert options.spec.get("container_internet_access") is expected
+
+
+def test_rejects_unrecognised_internet_access_value(svc: OllamaService) -> None:
+    with pytest.raises(HTTPException) as exc:
+        svc._validate_container_internet_access({"container_internet_access": "maybe"})  # pyright: ignore[reportPrivateUsage]
+
+    assert exc.value.status_code == 400

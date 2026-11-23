@@ -1614,3 +1614,31 @@ async def test_download_model_reports_the_catalog_size_as_total(svc: SpeachesAIS
 
     assert stream.emit.call_args_list[1].args[0]["data"] == {"completed": 1_000_000, "total": 100_000_000}
     assert stream.emit.call_args_list[-1].args[0]["data"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("choice", "offline"), [("false", True), ("true", False)])
+async def test_install_instance_without_container_internet_makes_huggingface_hub_offline(
+    svc: SpeachesAIService, deps: dict[str, Any], tmp_path: Path, choice: str, offline: bool
+) -> None:
+    deps["docker_service"].get_docker_subnet.return_value = "my-net"
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+    deps["docker_service"].get_docker_container_name.return_value = "df-speaches"
+    deps["docker_service"].get_user_for_docker = AsyncMock(return_value="0:0")
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(-1, True, False))
+    deps["docker_service"].get_container_host.return_value = "df-speaches"
+    deps["docker_service"].get_container_port.return_value = 8000
+
+    with (
+        patch.object(svc, "_download_image_or_set_progress", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "_verify_docker_image", new_callable=AsyncMock),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "get_specified_hardware_parts", return_value=[]),
+        patch.object(svc, "_get_working_dir", return_value=tmp_path),  # pyright: ignore[reportPrivateUsage]
+    ):
+        promise = await svc._install_instance(  # pyright: ignore[reportPrivateUsage]
+            "default", InstallServiceIn(spec={"hardware": False, "container_internet_access": choice})
+        )
+        await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert ("HF_HUB_OFFLINE" in docker_options.env_vars) is offline

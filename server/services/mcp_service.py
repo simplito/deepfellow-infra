@@ -52,7 +52,15 @@ from server.models.services import (
     ServiceSpecification,
     UninstallServiceIn,
 )
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    apply_container_internet_access,
+    container_internet_access_model_field,
+)
 from server.services_manager import ServicesManager
 from server.utils.core import (
     PromiseWithProgress,
@@ -649,8 +657,10 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
         default_prefix: str,
         required_envs: list[str] | dict[str, str] | None = None,
         required_headers: list[str] | dict[str, str] | None = None,
+        *,
+        has_container: bool = True,
     ) -> ModelSpecification:
-        """Return the model specification."""
+        """Return the model specification; a proxy model (`has_container=False`) runs no container of its own."""
         return ModelSpecification(
             fields=[
                 ModelField(
@@ -693,6 +703,7 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
                     ),
                     required_keys=list(required_headers) if required_headers else None,
                 ),
+                *([container_internet_access_model_field(default=True)] if has_container else []),
             ]
         )
 
@@ -1019,7 +1030,7 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
         required_headers = list(parsed.required_headers.keys() if parsed.required_headers else [])
         return SrvMcpModel(
             model_props=ModelProps(private=parsed.private, type="mcp", endpoints=[f"/mcp/{prefix}/mcp"], transport=parsed.transport),
-            model_spec=self.get_default_model_spec(prefix, None, parsed.required_headers),
+            model_spec=self.get_default_model_spec(prefix, None, parsed.required_headers, has_container=False),
             model_type="mcp",
             default_prefix=prefix,
             size="",
@@ -2139,6 +2150,8 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
                 )
                 docker_options = apply_image_version_override(docker_options, options.spec.get("image_version"))
                 await self._verify_docker_image(docker_options.image, options.ignore_warnings)
+            docker_options = apply_container_internet_access(docker_options, options.spec)
+            await self._verify_container_isolation(docker_options.internet_access, options.ignore_warnings)
         except BaseException:
             self._installing.discard(key)
             raise

@@ -44,7 +44,15 @@ from server.models.services import (
     UninstallServiceIn,
 )
 from server.serviceprovider import ServiceRawConfig
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    apply_container_internet_access,
+    container_internet_access_model_field,
+)
 from server.utils.core import (
     PromiseWithProgress,
     Stream,
@@ -338,6 +346,7 @@ class CustomService(Base2Service[InstalledInfo, DownloadedInfo]):
                     default=default_prefix,
                 ),
                 self.get_proxy_timeout_field(),
+                container_internet_access_model_field(default=True),
             ]
         )
 
@@ -754,6 +763,7 @@ class CustomService(Base2Service[InstalledInfo, DownloadedInfo]):
             await self.validate_docker_image_version_for_model(model_id, options.spec.get("image_version"), options.spec.get("hardware"))
             docker_options = model.options(options.spec) if isinstance(model.options, Callable) else model.options
             docker_options = apply_image_version_override(docker_options, options.spec.get("image_version"))
+            docker_options = apply_container_internet_access(docker_options, options.spec)
             if container_name_override or not isinstance(model.options, Callable):
                 # Copy first - a static, non-callable model.options is shared across installs. Its container_name
                 # was derived when the model list was built, so re-derive it: a live suffix change must apply too.
@@ -762,6 +772,7 @@ class CustomService(Base2Service[InstalledInfo, DownloadedInfo]):
                     docker_options.name
                 )
             await self._verify_docker_image(docker_options.image, options.ignore_warnings)
+            await self._verify_container_isolation(docker_options.internet_access, options.ignore_warnings)
         except BaseException:
             self._installing.discard(key)
             raise
@@ -911,7 +922,7 @@ def create_bge_m3_model(custom_service: CustomService, subnet: str | None) -> Sr
             context_window=BGE_M3_CONTEXT_WINDOW,
             max_context_window=BGE_M3_CONTEXT_WINDOW,
         ),
-        model_spec=ModelSpecification(fields=fields),
+        model_spec=ModelSpecification(fields=[*fields, container_internet_access_model_field(default=True)]),
         model_type="custom",
         default_prefix="deepfellow-bge-m3",
         size="5.00GB",
@@ -994,7 +1005,7 @@ def create_lemmatizer_model(custom_service: CustomService, subnet: str | None) -
 
     return SrvCustomModel(
         model_props=ModelProps(private=True, type="custom", endpoints=["/custom/v1/lemmatize"]),
-        model_spec=ModelSpecification(fields=fields),
+        model_spec=ModelSpecification(fields=[*fields, container_internet_access_model_field(default=True)]),
         model_type="custom",
         default_prefix="lemmatizer",
         size="1.89GB",
@@ -1045,7 +1056,7 @@ def create_gliner_model(custom_service: CustomService, subnet: str | None) -> Sr
 
     return SrvCustomModel(
         model_props=ModelProps(private=True, type="custom", endpoints=["/custom/gliner/extract_entities"]),
-        model_spec=ModelSpecification(fields=fields),
+        model_spec=ModelSpecification(fields=[*fields, container_internet_access_model_field(default=True)]),
         model_type="custom",
         default_prefix="gliner",
         size="9.68GB",
@@ -1305,7 +1316,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
 
     return SrvCustomModel(
         model_props=ModelProps(private=True, type="custom", endpoints=["/custom/doc_chunker/"]),
-        model_spec=ModelSpecification(fields=fields),
+        model_spec=ModelSpecification(fields=[*fields, container_internet_access_model_field(default=True)]),
         model_type="custom",
         default_prefix="doc_chunker",
         size="15GB",

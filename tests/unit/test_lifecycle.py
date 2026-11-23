@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from server.config import ConfigError
-from server.lifecycle import check_subnet, lifespan
+from server.lifecycle import _reconnect_isolated_network, check_subnet, lifespan  # pyright: ignore[reportPrivateUsage]
 from server.lifecycle import logger as lifecycle_logger
 from server.utils.exceptions import AppStartError
 from server.utils.sentry import SentryManager
@@ -422,3 +422,25 @@ async def test_lifespan_shutdown_cancels_loading_before_stopping_services(app: F
 
     assert order == ["cancel installs", "stop services"]
     assert tasks[0].cancelled()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_reattaches_infra_to_the_isolated_network(app: FastAPI, base_mocks: dict[str, Mock]) -> None:
+    _apply_base_patches(base_mocks)
+    docker_service = base_mocks["server.lifecycle.create_docker_service"].return_value
+
+    async with lifespan(app):
+        pass
+
+    assert docker_service.reconnect_to_isolated_network.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnect_isolated_network_failure_does_not_block_startup() -> None:
+    docker_service = Mock()
+    docker_service.reconnect_to_isolated_network = AsyncMock(side_effect=RuntimeError("docker down"))
+
+    with patch("server.lifecycle.logger") as mock_logger:
+        await _reconnect_isolated_network(docker_service)
+
+    assert "re-attached" in mock_logger.warning.call_args.args[0]
