@@ -41,7 +41,15 @@ from server.models.services import (
     ServiceSpecification,
     UninstallServiceIn,
 )
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+)
 from server.utils.core import (
     PromiseWithProgress,
     Stream,
@@ -114,6 +122,7 @@ class ModelInstalledInfo:
 
 class RerankOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
     keep_alive: int | None = None
 
 
@@ -142,6 +151,7 @@ class DownloadedInfo:
 
 
 class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
+    _container_internet_access_default = False
     hugging_face_cache_path = "/mnt/hf"
     models: dict[str, dict[str, RerankModel]]
     _installing: set[tuple[str, str]]
@@ -188,6 +198,7 @@ class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
                 ),
             ]
         )
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def get_model_spec(self) -> ModelSpecification:
@@ -274,6 +285,7 @@ class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
         hardware_parts = self.get_specified_hardware_parts(parsed_options.hardware)
         image = self._get_image(hardware_parts)
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -289,6 +301,8 @@ class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
             # USER is set because torch's inductor cache falls back to getpass.getuser(), which raises
             # `KeyError: getpwuid(): uid not found` for a uid with no passwd entry in the image.
             envs = {"HF_HOME": self.hugging_face_cache_path, "USER": "deepfellow", "HOME": self.hugging_face_cache_path}
+            if not parsed_options.container_internet_access:
+                envs["HF_HUB_OFFLINE"] = "1"  # models are downloaded by Infra into the mounted cache
             if parsed_options.keep_alive is not None:
                 envs["DF_RERANK_KEEP_ALIVE"] = str(parsed_options.keep_alive)
             docker_options = DockerOptions(
@@ -302,6 +316,7 @@ class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
                 user=await self.docker_service.get_user_for_docker(),
                 restart="unless-stopped",
                 subnet=subnet,
+                internet_access=parsed_options.container_internet_access,
                 healthcheck={
                     "test": "wget -q --spider http://localhost:8089",
                     "interval": "30s",

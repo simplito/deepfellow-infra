@@ -41,7 +41,16 @@ from server.models.services import (
     ServiceSpecification,
     UninstallServiceIn,
 )
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig, default_gpu_cpu_image_name
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+    default_gpu_cpu_image_name,
+)
 from server.utils.core import (
     PromiseWithProgress,
     Stream,
@@ -188,6 +197,7 @@ type OptionalModelTtl = Annotated[Annotated[int, Field(ge=-1)] | None, BeforeVal
 
 class SpeachesAIOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
     keep_alive: OptionalModelTtl = None
 
 
@@ -230,6 +240,7 @@ class SpeachesModel:
 
 
 class SpeachesAIService(Base2Service[InstalledInfo, DownloadedInfo]):
+    _container_internet_access_default = False
     models: dict[str, dict[str, SpeachesModel]]
     _installing: set[tuple[str, str]]
 
@@ -271,6 +282,7 @@ class SpeachesAIService(Base2Service[InstalledInfo, DownloadedInfo]):
                 required=False,
             )
         )
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def get_model_spec(self) -> ModelSpecification:
@@ -362,6 +374,7 @@ class SpeachesAIService(Base2Service[InstalledInfo, DownloadedInfo]):
         image = self._get_image(self.is_given_hardware_support_gpu(parsed_options.hardware))
 
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -370,6 +383,8 @@ class SpeachesAIService(Base2Service[InstalledInfo, DownloadedInfo]):
             subnet = self.docker_service.get_docker_subnet()
             name = f"{self.get_service_id(instance)}"
             env_vars = {"ENABLE_UI": "False"}
+            if not parsed_options.container_internet_access:
+                env_vars["HF_HUB_OFFLINE"] = "1"  # models are downloaded by Infra into the mounted cache
             if parsed_options.keep_alive is not None:
                 env_vars["STT_MODEL_TTL"] = str(parsed_options.keep_alive)
                 env_vars["TTS_MODEL_TTL"] = str(parsed_options.keep_alive)
@@ -387,6 +402,7 @@ class SpeachesAIService(Base2Service[InstalledInfo, DownloadedInfo]):
                 # "exec: uvicorn: not found" (exit 127) and restart-loops, never going healthy.
                 user="0:0",
                 subnet=subnet,
+                internet_access=parsed_options.container_internet_access,
                 healthcheck={
                     "test": "curl --fail http://localhost:8000/health || exit 1",
                     "interval": "30s",

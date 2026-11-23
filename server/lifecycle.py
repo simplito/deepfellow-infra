@@ -15,7 +15,7 @@ from fastapi import FastAPI
 
 from server.applicationcontext import ApplicationContext
 from server.config import ConfigError, get_main_dir, load_config
-from server.docker import create_docker_service
+from server.docker import DockerService, create_docker_service
 from server.dynamic_config import load_or_init as load_dynamic_config
 from server.endpointregistry import EndpointRegistry
 from server.metrics import MetricsService
@@ -53,6 +53,15 @@ from server.utils.tracing import OtlpLoggingManager, tracer
 from server.websockets.infra_websocket_server import InfraWebsocketServer
 from server.websockets.parent_infra import ParentInfra
 from server.websockets.parent_infra_group import ParentInfraGroup
+
+
+async def _reconnect_isolated_network(docker_service: DockerService) -> None:
+    """Re-attach DF Infra to its isolated docker network; containers without internet access depend on it."""
+    try:
+        await docker_service.reconnect_to_isolated_network()
+    except Exception:
+        # They stay unreachable until this succeeds, but that must not block startup.
+        logger.warning("DF Infra could not be re-attached to its isolated docker network", exc_info=True)
 
 
 @asynccontextmanager
@@ -110,6 +119,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.context = context = ApplicationContext(endpoint_registry, config, service_provider, services_manager)
         app.state.port_service = port_service = PortService()
         app.state.docker_service = docker_service = await create_docker_service(port_service, config)
+        await _reconnect_isolated_network(docker_service)
         app.state.model_downloader = model_downloader = ModelDownloader(app.state.config)
 
         model_input = (config, endpoint_registry, service_provider, model_downloader, docker_service, hardware, services_manager)

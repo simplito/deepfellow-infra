@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **Breaking:** the Ollama `mode` option is removed: Infra downloads Ollama models exactly when `container_internet_access` is off. An instance saved with `mode: offline` keeps Infra downloading and gets `container_internet_access` off on upgrade (or, with a warning, keeps container internet access if `DF_DOCKER_SUBNET` is not set, while Infra still downloads the models). A `mode: online` sent to the API keeps internet access on. With `DF_DOCKER_SUBNET` set, a leftover `mode` is dropped and `container_internet_access` alone decides.
 - The OpenSpec skills (`openspec-*`) are regenerated with `openspec update` from OpenSpec 2.1.0 instead of 1.15.0. They live in `.agents/skills/`; `.claude/skills/openspec-*` are links to them. The `/opsx:*` commands are gone — use the matching skill (`/opsx:propose` becomes `/openspec-propose`). `openspec/config.yaml` records `skillsScope: project`, so `openspec update` keeps the skills in the repo without asking.
 - Speed up tests
 - Requires `typer>=0.29.1` (was `>=0.20.0`), dropping click 9.0 deprecation warnings.
@@ -20,6 +21,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Install option `container_internet_access` cuts service and model containers off from the internet.
+- `container_internet_access` false needs `DF_DOCKER_SUBNET`.
+- Ollama without container internet access downloads models through Infra (it replaces the `mode` option).
+- `container_internet_access` applies to new installs only; existing ones keep internet access.
+- Finetune keeps `container_internet_access` on by default and rejects `false`: its container downloads base models itself, so jobs fail without internet.
+- Containers without internet access on Docker 28+ can no longer reach the host; older Docker versions show a warning when this option is turned off (it blocks the install only if you turned it off yourself; a default install records it as a service warning), including CVE-2024-29018 (DNS leak) on Docker older than 26.0.0 / 25.0.5 / 23.0.11.
+- Stable Diffusion keeps `container_internet_access` on by default until it is verified offline.
 - Installing a model on a non-default llama.cpp instance no longer fails with `invalid container name`.
 
 ## [0.40.0] - 2026-11-18

@@ -52,7 +52,16 @@ from server.models.services import (
     ServiceSpecification,
     UninstallServiceIn,
 )
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig, default_gpu_cpu_image_name
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+    default_gpu_cpu_image_name,
+)
 from server.utils.core import (
     PromiseWithProgress,
     Stream,
@@ -195,6 +204,7 @@ class ModelInstalledInfo(BaseModel):
 
 class SDOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
     expose_api_at_prefix: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]+$")] = ""
 
 
@@ -229,6 +239,8 @@ class DefaultSdNextConfig(NamedTuple):
 
 
 class StableDiffusionService(Base2Service[InstalledInfo, DownloadedInfo]):
+    # Not verified to work offline yet (HF_HUB_OFFLINE is not set and the image may fetch files itself), so it keeps internet by default.
+    _container_internet_access_default = True
     models: dict[str, dict[str, StableDiffusionModel]]
     _installing: set[tuple[str, str]]
 
@@ -261,6 +273,7 @@ class StableDiffusionService(Base2Service[InstalledInfo, DownloadedInfo]):
             ServiceField(type="text", name="expose_api_at_prefix", description="Expose SD API at prefix", required=False, default="sd")
         ]
         fields = self.add_hardware_field_to_spec(fields)
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def get_model_spec(self) -> ModelSpecification:
@@ -382,6 +395,7 @@ class StableDiffusionService(Base2Service[InstalledInfo, DownloadedInfo]):
         ]
         image = self._get_image(self.is_given_hardware_support_gpu(parsed_options.hardware))
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -402,6 +416,7 @@ class StableDiffusionService(Base2Service[InstalledInfo, DownloadedInfo]):
                 volumes=volumes,
                 restart="unless-stopped",
                 subnet=subnet,
+                internet_access=parsed_options.container_internet_access,
                 user=await self.docker_service.get_user_for_docker(),
                 healthcheck={
                     "test": "curl --fail http://localhost:7860/sdapi/v1/status || exit 1",

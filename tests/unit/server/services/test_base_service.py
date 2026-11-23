@@ -42,6 +42,7 @@ from server.services.base2_service import (
     InstallingModel,
     InstanceConfig,
     ModelConfig,
+    restoring_saved_install,
 )
 from server.services.base_service import BaseService
 from server.utils.core import PromiseWithProgress, Stream, StreamChunk, StreamChunkProgress
@@ -4096,6 +4097,34 @@ async def test_verify_docker_image_error_message_joins_several_warnings(base2_sv
     assert body["error"]["message"] == "Docker image does not exist foo/bar:1. Cannot access docker image, authorization failed foo/bar:1."
 
 
+@pytest.mark.asyncio
+async def test_verify_container_isolation_raises_when_docker_cannot_isolate(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["Docker 28.0+ is required"])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await base2_svc._verify_container_isolation(False, False)  # pyright: ignore[reportPrivateUsage]
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {"warnings": ["Docker 28.0+ is required"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("internet_access", "ignore_warning"), [(True, False), (False, True)])
+async def test_verify_container_isolation_passes_with_internet_or_ignored_warnings(
+    base2_svc: _Base2Impl, base2_deps: dict[str, Any], internet_access: bool, ignore_warning: bool
+) -> None:
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["w1"])
+
+    await base2_svc._verify_container_isolation(internet_access, ignore_warning)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_verify_container_isolation_passes_when_docker_can_isolate(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+
+    await base2_svc._verify_container_isolation(False, False)  # pyright: ignore[reportPrivateUsage]
+
+
 def test_get_specified_hardware_parts_matches_gpu_by_name(base2_deps: dict[str, Any]) -> None:
     gpu = NvidiaGpuInfo(name="RTX 3090", vram="24 GB", id=0)
     hw = MagicMock()
@@ -4809,6 +4838,32 @@ async def test_rollback_after_failed_update_clears_installing_on_cancellation(ba
 
 
 @pytest.mark.asyncio
+async def test_rollback_after_failed_update_does_not_block_on_isolation_warnings(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    """The rollback reinstalls an already accepted config, so isolation warnings must not make it fail (and the flag must be reset)."""
+    base2_svc.docker_service.get_isolation_warnings = AsyncMock(return_value=["gateway reachable"])  # pyright: ignore[reportAttributeAccessIssue]
+    previous_options = InstallServiceIn(spec={"key": "old"})
+    seen: list[bool] = []
+
+    async def fake_install(*_args: Any, **_kwargs: Any) -> Any:
+        seen.append(restoring_saved_install.get())
+        await base2_svc._verify_container_isolation(False, False)  # pyright: ignore[reportPrivateUsage]
+        return PromiseWithProgress(value=object())
+
+    with (
+        patch.object(base2_svc, "_install_instance", new=fake_install),
+        patch.object(base2_svc, "_finish_successful_reinstall", new=AsyncMock()),
+    ):
+        restored = await base2_svc._rollback_after_failed_update(  # pyright: ignore[reportPrivateUsage]
+            "default", previous_options, [], RuntimeError("update failed"), previous_container_name=None
+        )
+        await base2_svc.drain_warning_tasks()
+
+    assert restored is True
+    assert seen == [True]
+    assert restoring_saved_install.get() is False
+
+
+@pytest.mark.asyncio
 async def test_update_instance_rollback_blocks_concurrent_calls_until_settled(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
     """A concurrent install/update must be rejected while the automatic rollback is still in flight, not race it."""
     base2_deps["service_provider"].save_service_config = AsyncMock()
@@ -5242,3 +5297,88 @@ async def test_models_are_unmarked_when_pull_is_cancelled(base2_svc: _Base2Impl)
     await task
 
     base2_svc.endpoint_registry.clear_model_loading.assert_called_once_with("llama3")  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_verify_container_isolation_does_not_block_a_restored_install(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["Docker 28.0+ is required"])
+    base2_svc._record_warning_in_background = MagicMock()  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+    token = restoring_saved_install.set(True)
+    try:
+        await base2_svc._verify_container_isolation(False, False)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        restoring_saved_install.reset(token)
+
+    base2_svc._record_warning_in_background.assert_called_once()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_restored_install_records_isolation_warning_after_the_install_dismisses_warnings(
+    base2_svc: _Base2Impl, base2_deps: dict[str, Any]
+) -> None:
+    """The install's success dismisses the instance's warnings, so the isolation warning must survive it."""
+    service_provider = base2_deps["service_provider"]
+    service_provider.save_service_config = AsyncMock()
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["Docker 28.0+ is required"])
+    promise: PromiseWithProgress[Any, StreamChunk] = PromiseWithProgress(value={})
+
+    async def install(_instance: str, options: InstallServiceIn, _name: str | None = None) -> Any:
+        await base2_svc._verify_container_isolation(False, options.ignore_warnings)  # pyright: ignore[reportPrivateUsage]
+        return promise
+
+    with patch.object(base2_svc, "_install_instance", new=AsyncMock(side_effect=install)):
+        result = await base2_svc.install_instance("default", InstallServiceIn(spec={}), InstanceConfig(options=InstallServiceIn(spec={})))
+        await result.wait()
+
+    service_provider.add_warning.assert_awaited_once_with(
+        "test-b2", "Container isolation is not complete: Docker 28.0+ is required", instance="default", model_id=None
+    )
+    call_names = [name for name, _args, _kwargs in service_provider.mock_calls]
+    assert call_names.index("add_warning") > call_names.index("dismiss_warnings_matching_any")
+
+
+@pytest.mark.asyncio
+async def test_install_that_took_the_isolation_default_is_not_blocked_by_isolation_warnings(
+    base2_svc: _Base2Impl, base2_deps: dict[str, Any]
+) -> None:
+    """Clients that never heard of the option (df-cli, e2e) must keep installing on Docker older than 28."""
+    service_provider = base2_deps["service_provider"]
+    service_provider.save_service_config = AsyncMock()
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["Docker 28.0+ is required"])
+    promise: PromiseWithProgress[Any, StreamChunk] = PromiseWithProgress(value={})
+
+    async def install(_instance: str, options: InstallServiceIn, _name: str | None = None) -> Any:
+        await base2_svc._verify_container_isolation(False, options.ignore_warnings)  # pyright: ignore[reportPrivateUsage]
+        return promise
+
+    with patch.object(base2_svc, "_install_instance", new=AsyncMock(side_effect=install)):
+        result = await base2_svc.install_instance("default", InstallServiceIn(spec={}))
+        await result.wait()
+
+    service_provider.add_warning.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_install_that_chose_isolation_is_blocked_by_isolation_warnings(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    base2_deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=["Docker 28.0+ is required"])
+
+    async def install(_instance: str, options: InstallServiceIn, _name: str | None = None) -> Any:
+        await base2_svc._verify_container_isolation(False, options.ignore_warnings)  # pyright: ignore[reportPrivateUsage]
+
+    with (
+        patch.object(base2_svc, "_install_instance", new=AsyncMock(side_effect=install)),
+        patch.object(base2_svc, "_container_internet_access_default", False),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await base2_svc.install_instance("default", InstallServiceIn(spec={"container_internet_access": False}))
+
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_record_isolation_notes_survives_a_failing_warning_write(base2_svc: _Base2Impl, base2_deps: dict[str, Any]) -> None:
+    base2_deps["service_provider"].add_warning = AsyncMock(side_effect=RuntimeError("disk full"))
+
+    await base2_svc._record_isolation_notes(["Docker 28.0+ is required"], "default", "m1")  # pyright: ignore[reportPrivateUsage]
+
+    base2_deps["service_provider"].add_warning.assert_awaited_once()

@@ -48,7 +48,15 @@ from server.models.services import (
     UninstallServiceIn,
 )
 from server.services import model_catalog_refresh
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+)
 from server.services.model_catalog_refresh import huggingface_refresh_guard
 from server.utils.core import (
     PromiseWithProgress,
@@ -146,6 +154,7 @@ class ModelInstalledInfo:
 
 class LLamacppOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
     kv_cache_type: str = "f16"
     num_parallel: int = 1
 
@@ -175,6 +184,7 @@ class DownloadedInfo:
 
 
 class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
+    _container_internet_access_default = False
     models: dict[str, dict[str, LlamacppModel]]
     _vram_cache: dict[tuple[str, str], float]
     _installing: set[tuple[str, str]]
@@ -306,6 +316,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                 required=False,
             )
         )
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def get_model_spec(self) -> ModelSpecification:
@@ -390,6 +401,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
         image_version = options.spec.get("image_version")
         image = self._get_image(hardware_parts, image_version)
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -707,6 +719,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                     volumes=volumes,
                     hardware=hardware_parts,
                     subnet=subnet,
+                    internet_access=installed.parsed_options.container_internet_access,
                 )
                 docker_exposed_port, _, adopted = await self.docker_service.install_and_run_docker(docker_options)
                 self._log_cache.pop(docker_options.container_name or "", None)

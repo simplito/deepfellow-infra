@@ -41,6 +41,7 @@ import {
 } from "@/components/ui/tooltip";
 import { apiClient } from "@/deepfellow/client";
 import type { GpuStats, SpecField } from "@/deepfellow/types";
+import { getInternetAccessNotice } from "@/utils/container-internet-access";
 import { useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
@@ -58,7 +59,9 @@ export interface DynamicFormFieldsProps {
   formData: Record<string, unknown>;
   errors: Record<string, string>;
   onChange: (name: string, value: unknown) => void;
+  /** Service type; drives the internet access notice and docker tag lookups. */
   serviceId?: string;
+  /** Model being edited; passed to docker tag lookups. */
   modelId?: string;
   /** Field names to render read-only (grayed out) - e.g. `id` while editing, since the backend
    * rejects changing it there and only allows a new one via duplicate. */
@@ -424,6 +427,25 @@ export function DynamicFormFields({
                     onChange(field.name, checked === true)
                   }
                 />
+                {(() => {
+                  const notice = getInternetAccessNotice(
+                    field.name,
+                    formData[field.name],
+                    serviceId,
+                  );
+                  return notice ? (
+                    <span
+                      className={
+                        notice.tone === "warning"
+                          ? "text-sm text-amber-600"
+                          : "text-sm text-muted-foreground"
+                      }
+                      data-testid="internet-access-notice"
+                    >
+                      {notice.text}
+                    </span>
+                  ) : null;
+                })()}
               </div>
             ) : field.type === "oneof" ? (
               <Select
@@ -560,6 +582,18 @@ export function initFormData(fields: SpecField[]): Record<string, unknown> {
   return initial;
 }
 
+/**
+ * A bool field saved through the API or CLI may hold a string ("true"/"false"); read it as the
+ * boolean it means, so the form does not show it unchecked and then send `false` back.
+ */
+function normalizeBoolValue(field: SpecField, value: unknown): unknown {
+  if (field.type !== "bool" || typeof value !== "string") return value;
+  const text = value.trim().toLowerCase();
+  if (["true", "1", "yes", "on"].includes(text)) return true;
+  if (["false", "0", "no", "off"].includes(text)) return false;
+  return value;
+}
+
 export function mergeInitialData(
   fields: SpecField[],
   initialData: Record<string, unknown> | undefined,
@@ -569,7 +603,7 @@ export function mergeInitialData(
   const merged = { ...defaults };
   for (const field of fields) {
     if (field.name in initialData) {
-      merged[field.name] = initialData[field.name];
+      merged[field.name] = normalizeBoolValue(field, initialData[field.name]);
     }
   }
   return merged;

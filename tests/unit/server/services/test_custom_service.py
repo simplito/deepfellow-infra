@@ -2471,3 +2471,31 @@ def test_get_secret_values_empty_when_not_installed_custom(svc: CustomService) -
     svc.instances_info["default"].installed = None
 
     assert svc.get_secret_values() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("spec_value", "expected"), [(None, True), ("true", True), ("false", False)])
+async def test_install_model_passes_container_internet_access_to_docker(
+    svc: CustomService, deps: dict[str, Any], spec_value: str | None, expected: bool
+) -> None:
+    """Unset keeps internet, which is also what a model installed before the option existed has."""
+    svc.instances_info["default"].installed = InstalledInfo(models={}, options=InstallServiceIn(spec={}))
+    deps["docker_service"].get_image_warnings = AsyncMock(return_value=[])
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=[])
+    deps["docker_service"].is_docker_image_pulled = AsyncMock(return_value=True)
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(8090, True, False))
+    deps["docker_service"].get_container_host.return_value = "172.20.0.1"
+    deps["docker_service"].get_container_port.return_value = 8090
+    deps["endpoint_registry"].register_custom_endpoint_as_proxy.return_value = "reg-1"
+    spec = {"prefix": "lemmatizer"} | ({"container_internet_access": spec_value} if spec_value else {})
+
+    promise = await svc._install_model("default", "lemmatizer", InstallModelIn(spec=spec))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    assert deps["docker_service"].install_and_run_docker.call_args.args[0].internet_access is expected
+
+
+def test_default_model_spec_offers_container_internet_access_on_by_default(svc: CustomService) -> None:
+    field = next(f for f in svc.get_default_model_spec("p").fields if f.name == "container_internet_access")
+
+    assert (field.type, field.default) == ("bool", "true")

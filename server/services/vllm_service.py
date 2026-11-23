@@ -57,7 +57,15 @@ from server.models.services import (
     UninstallServiceIn,
 )
 from server.services import model_catalog_refresh
-from server.services.base2_service import Base2Service, CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base2_service import (
+    Base2Service,
+    ContainerInternetAccess,
+    CustomModel,
+    Instance,
+    InstanceConfig,
+    ModelConfig,
+    container_internet_access_field,
+)
 from server.services.finetune_service import FinetuneService
 from server.services.model_catalog_refresh import huggingface_refresh_guard
 from server.utils.core import (
@@ -321,6 +329,7 @@ class ModelInstalledInfo:
 
 class VllmOptions(BaseModel):
     hardware: str | bool | None = None
+    container_internet_access: ContainerInternetAccess = True
 
 
 class VllmModelOptions(BaseModel):
@@ -357,6 +366,7 @@ class AdapterMetadata:
 
 
 class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
+    _container_internet_access_default = False
     hugging_face_cache_path = "/mnt/hf"
     models: dict[str, dict[str, VllmModel]]
     gpu_memory_utilization = 0
@@ -509,6 +519,7 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                 required=False,
             )
         )
+        fields = [*fields, container_internet_access_field(default=self._internet_access_field_default())]
         return ServiceSpecification(fields=fields)
 
     def _get_model_install_fields(self, instance: str, model_id: str) -> Sequence[ModelField]:
@@ -841,6 +852,7 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
         image_version = options.spec.get("image_version")
         image = self._get_image(self.is_given_hardware_support_gpu(parsed_options.hardware), image_version)
         await self._verify_docker_image(image.name, options.ignore_warnings)
+        await self._verify_container_isolation(parsed_options.container_internet_access, options.ignore_warnings)
 
         async def func(stream: Stream[StreamChunk]) -> InstalledInfo:
             await self._download_image_or_set_progress(stream, image)
@@ -1535,6 +1547,7 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                         shm_size=model.shm_size,
                         ulimits=model.ulimits,
                         subnet=subnet,
+                        internet_access=info.parsed_options.container_internet_access,
                         healthcheck={
                             "test": "curl --fail http://localhost:8000/health || exit 1",
                             "interval": "80s",

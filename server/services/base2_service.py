@@ -4,18 +4,20 @@
 """Base2 service."""
 
 import asyncio
+import contextvars
+import copy
 import shutil
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Protocol, TypeVar, cast
 
 from fastapi import HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator
 
 from server.config import AppSettings
 from server.docker import (
@@ -353,12 +355,82 @@ _INSTALL_STATUS_WAIT_TIMEOUT_SECONDS = 30
 # lifecycle.py awaits every service's check before accepting requests.
 _PLATFORM_CHECK_TIMEOUT_SECONDS = 20
 _CANCEL_WAIT_TIMEOUT_SECONDS = 30
+CONTAINER_INTERNET_ACCESS = "container_internet_access"
+"""Spec key of the install option that lets a container reach the internet (see DockerOptions.internet_access)."""
+_SpecOptionsT = TypeVar("_SpecOptionsT", InstallServiceIn, InstallModelIn)
+_FALSE_VALUES = ("false", "0", "no", "off")
+_TRUE_VALUES = ("true", "1", "yes", "on")
+
+
+ContainerInternetAccess = Annotated[
+    bool, BeforeValidator(lambda value: parse_container_internet_access({CONTAINER_INTERNET_ACCESS: value}))
+]
+"""Pydantic type of the `container_internet_access` option: a blank or missing value means the container has internet."""
+
+
+def container_internet_access_field(default: bool) -> ServiceField:
+    """Return the install form field switching a container's internet access, preset to *default*."""
+    return ServiceField(
+        type="bool",
+        name=CONTAINER_INTERNET_ACCESS,
+        description="Allow the container to reach the internet. When off, it is attached to an isolated docker network "
+        "and can talk only to DeepFellow Infra (requires DF_DOCKER_SUBNET, i.e. Infra running in a docker container)",
+        required=False,
+        default="true" if default else "false",
+    )
+
+
+def container_internet_access_model_field(default: bool) -> ModelField:
+    """Return the model install form field switching a container's internet access, preset to *default*."""
+    field = container_internet_access_field(default)
+    return ModelField(type="bool", name=field.name, description=field.description, required=False, default=field.default)
+
+
+def apply_container_internet_access(docker_options: DockerOptions, spec: Mapping[str, Any] | None) -> DockerOptions:
+    """Return *docker_options* with the internet access chosen in the install *spec*.
+
+    Copies before changing, since a static model.options is one instance shared by every install of the model.
+    """
+    internet_access = parse_container_internet_access(spec)
+    if docker_options.internet_access == internet_access:
+        return docker_options
+    docker_options = copy.copy(docker_options)
+    docker_options.internet_access = internet_access
+    return docker_options
+
+
+def parse_container_internet_access(spec: Mapping[str, Any] | None) -> bool:
+    """Return whether *spec* leaves the container its internet access; a spec without the option predates it, so True.
+
+    Raises ValueError for a value that is not a recognised boolean, so a typo never silently grants internet access.
+    """
+    value = (spec or {}).get(CONTAINER_INTERNET_ACCESS)
+    if value is None or value == "":
+        return True
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _FALSE_VALUES:
+        return False
+    if text in _TRUE_VALUES:
+        return True
+    msg = f"{CONTAINER_INTERNET_ACCESS} must be a boolean (true/false), got {value!r}"
+    raise ValueError(msg)
+
+
 # Bounds how long a caller waits for install_instance()'s pre-promise setup work (Docker
 # image/registry checks) to settle - not the install itself, which can legitimately run far longer
 # than this and is awaited separately once a promise exists. A generous bound for setup work
 # specifically, so a genuinely hung service doesn't leave every poller waiting forever with no way
 # to notice or recover.
 _INSTANCE_INSTALL_STATUS_WAIT_TIMEOUT_SECONDS = 30
+
+# True while a saved install is restored, or an install that took the default isolation: isolation warnings must not block it
+# (see `_verify_container_isolation`).
+restoring_saved_install: contextvars.ContextVar[bool] = contextvars.ContextVar("restoring_saved_install", default=False)
+# Collects the isolation warnings of a restore (see `_collecting_isolation_notes`): they can only be recorded once the install
+# succeeded, because that success dismisses every warning of the instance.
+restore_isolation_notes: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("restore_isolation_notes", default=None)
 # update_instance()'s reservation doesn't resolve until _validate_update_options(), _uninstall_instance(),
 # AND _install_instance() all complete - unlike install_instance(), its pre-promise phase includes real
 # teardown work (stopping/removing containers, unregistering models), whose duration scales with what
@@ -422,11 +494,17 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
     _pins_registration_ids: bool = False
     """Override to True for services that persist registration ids (model- or instance-level), so a failed backfill warns about routes."""
     _legacy_spec_fields: frozenset[str] = frozenset()
+    # A removed spec field that stood for the internet access choice (Ollama `mode`). It only keeps meaning without a docker
+    # subnet, where the option cannot be turned off; with one it is dropped, so a leftover value can't override the option.
+    _legacy_internet_access_field: str | None = None
     """Spec keys still accepted for backward compatibility although ``get_spec()`` no longer lists them
     (e.g. ``gpu``, the old name of ``hardware``), so ``validate_spec_fields`` doesn't reject them."""
     _rejects_unknown_spec_fields: bool = False
     """Override to True for services whose install and update reject spec fields they don't support
     (see ``validate_spec_fields``). A saved config with such fields still loads, with a service warning."""
+    _container_internet_access_default: bool | None = None
+    """Override to True/False for services whose container gets the `container_internet_access` install option, with
+    this value as the default of a fresh install. Installs saved before the option existed keep internet access."""
     _edit_locks: dict[tuple[str, str], asyncio.Lock]
     # GPU utilization of a model being re-installed by an edit, so the reinstall (or a rollback) keeps its current size.
     _edit_kept_gpu_utilization: dict[tuple[str, str], float]
@@ -938,6 +1016,28 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             return None
         return match.gpu_memory_utilization
 
+    @staticmethod
+    @contextmanager
+    def _collecting_isolation_notes() -> Iterator[list[str]]:
+        """Collect the isolation warnings of the restore running inside, to record them with `_record_isolation_notes` afterwards."""
+        notes: list[str] = []
+        token = restore_isolation_notes.set(notes)
+        try:
+            yield notes
+        finally:
+            restore_isolation_notes.reset(token)
+
+    async def _record_isolation_notes(self, notes: Sequence[str], instance: str, model_id: str | None = None) -> None:
+        """Record the isolation warnings collected during a restore, after the success that dismisses an instance's warnings."""
+        if not notes:
+            return
+        try:
+            await self.service_provider.add_warning(
+                self.get_type(), f"Container isolation is not complete: {'; '.join(notes)}", instance=instance, model_id=model_id
+            )
+        except Exception:
+            logger.exception(f"{self.get_id(instance)} failed to record the container isolation warning")
+
     def _record_warning_in_background(self, message: str, *, instance: str | None = None, model_id: str | None = None) -> None:
         """Fire-and-forget a warning write from a synchronous callback, e.g. a promise's on_error."""
         task = asyncio.create_task(self.service_provider.add_warning(self.get_type(), message, instance=instance, model_id=model_id))
@@ -977,9 +1077,19 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             # separate success/failure handling below. Routing through install_model() directly
             # would run both, double-recording the warning on failure.
             container_name_override = None if derive_container_name else model.container_name
-            promise = await self._reserve_and_install(
-                instance, model.model_id, model.options, on_success, lambda _e: None, container_name_override=container_name_override
-            )
+            restore_token = restoring_saved_install.set(not derive_container_name)
+            try:
+                with self._collecting_isolation_notes() as isolation_notes:
+                    promise = await self._reserve_and_install(
+                        instance,
+                        model.model_id,
+                        model.options,
+                        on_success,
+                        lambda _e: None,
+                        container_name_override=container_name_override,
+                    )
+            finally:
+                restoring_saved_install.reset(restore_token)
             await promise.wait()
         except asyncio.CancelledError:
             if is_own_cancellation():
@@ -1008,6 +1118,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             await self.service_provider.dismiss_warnings_matching(self.get_type(), instance=instance, model_id=model.model_id)
         except Exception:
             logger.exception(f"{self.get_id(instance)} failed to dismiss warnings for model {model.model_id} after successful load")
+        await self._record_isolation_notes(isolation_notes, instance, model.model_id)
 
     async def load_instance(self, instance: str, instance_data: InstanceConfig) -> None:
         """Load instance of service."""
@@ -1232,6 +1343,11 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
                 raise HTTPException(status_code=400, detail=f"Service {self.get_id(instance)} on {instance} instance already installing")
 
         self._validate_install_spec_fields(options, instance_config)
+        # An install that didn't choose gets the default (off for most local services): isolation warnings are recorded for it
+        # instead of blocking, so installs that never heard of the option (df-cli, API clients) keep working on older Docker.
+        chose_internet_access = options.spec.get(CONTAINER_INTERNET_ACCESS) not in (None, "")
+        options = self._with_internet_access_default(options, restored=instance_config is not None)
+        self._validate_container_internet_access(options.spec, restored=instance_config is not None)
 
         # Reserve the slot synchronously (no `await` before this point) so a concurrent call can
         # never observe "not installing" once this one has started, no matter how long the
@@ -1250,18 +1366,23 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
                 await self.service_provider.dismiss_warnings_matching_any(self.get_type(), [(None, None), (instance, None)])
             except Exception:
                 logger.exception(f"{self.get_id(instance)} failed to dismiss warnings after successful install")
+            await self._record_isolation_notes(isolation_notes, instance)
             return InstallServiceOut(status="OK")
 
         def on_error(e: Exception) -> None:
             self.instances_info[instance].installing = None
             self._record_warning_in_background(f"Service instance '{instance}' failed to install: {e}", instance=instance)
 
+        restore_token = restoring_saved_install.set(instance_config is not None or not chose_internet_access)
         try:
-            promise = await self._install_instance(instance, options, instance_config.container_name if instance_config else None)
+            with self._collecting_isolation_notes() as isolation_notes:
+                promise = await self._install_instance(instance, options, instance_config.container_name if instance_config else None)
         except BaseException as e:
             self.instances_info[instance].installing = None
             reservation.reject(e)
             raise
+        finally:
+            restoring_saved_install.reset(restore_token)
 
         return reservation.resolve(promise, func, on_error)
 
@@ -1291,6 +1412,9 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         preserved_models = self._preserve_failed_models(instance, previous_config.models or [])
 
         options = self._validate_update_spec_fields(instance, options, previous_options)
+        options = self._with_previous_internet_access(options, previous_options)
+        options = self._without_stale_legacy_internet_field(options)
+        self._validate_container_internet_access(options.spec)
 
         # Reserve the slot synchronously (no `await` before this point) so a concurrent call can
         # never observe "not installing" once this one has started, no matter how long validation,
@@ -1334,6 +1458,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
 
         uninstalled = False
         try:
+            await self._verify_update_container_isolation(options)
             await self._validate_update_options(options)
             await self._uninstall_instance(instance, UninstallServiceIn(purge=False))
             uninstalled = True
@@ -1359,7 +1484,13 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         return reservation.resolve_with_chain(promise, chained_promise)
 
     async def _finish_successful_reinstall(
-        self, instance: str, data: InstalledInfoType, preserved_models: list[ModelConfig], *, context: str
+        self,
+        instance: str,
+        data: InstalledInfoType,
+        preserved_models: list[ModelConfig],
+        *,
+        context: str,
+        isolation_notes: Sequence[str] = (),
     ) -> None:
         """Shared post-reinstall bookkeeping for a reinstall that just succeeded.
 
@@ -1382,6 +1513,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             await self.service_provider.dismiss_warnings_matching_any(self.get_type(), [(None, None), (instance, None)])
         except Exception:
             logger.exception(f"{self.get_id(instance)} failed to dismiss warnings after successful {context}")
+        await self._record_isolation_notes(isolation_notes, instance)
 
     async def _rollback_after_failed_update(
         self,
@@ -1407,8 +1539,11 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         (see `_append_rollback_outcome`).
         """
         logger.warning(f"{self.get_id(instance)} update failed ({original_error}); attempting to restore the previous installation")
+        # The previous options were already accepted once, so isolation warnings must not block restoring them.
+        restore_token = restoring_saved_install.set(True)
         try:
-            promise = await self._install_instance(instance, previous_options, previous_container_name)
+            with self._collecting_isolation_notes() as isolation_notes:
+                promise = await self._install_instance(instance, previous_options, previous_container_name)
             data = await promise.wait()
         except asyncio.CancelledError:
             # Never swallow cancellation (e.g. app shutdown) - but still clear `installing` first, so
@@ -1426,9 +1561,11 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
                 instance=instance,
             )
             return False
+        finally:
+            restoring_saved_install.reset(restore_token)
 
         try:
-            await self._finish_successful_reinstall(instance, data, preserved_models, context="rollback")
+            await self._finish_successful_reinstall(instance, data, preserved_models, context="rollback", isolation_notes=isolation_notes)
         except Exception:
             # The rollback's own reinstall succeeded (the instance IS running the previous
             # configuration again) - only the bookkeeping after it failed. Distinguished from the
@@ -1471,6 +1608,94 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             e.args = (f"{e.args[0]} {suffix}", *e.args[1:])
         else:
             e.args = (suffix,)
+
+    def _validate_container_internet_access(self, spec: Mapping[str, Any] | None, *, restored: bool = False) -> None:
+        """Reject turning container internet access off when DF Infra has no docker subnet (DF_DOCKER_SUBNET).
+
+        Without it DF Infra reaches containers through ports published to the host, and docker does not
+        publish them for a container that is only on an internal network, so the container would be unreachable.
+        A spec restored from the saved config is not checked, so it can't block startup; docker rejects it on install.
+        """
+        if restored:
+            return
+        try:
+            internet_access = parse_container_internet_access(spec)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if internet_access or self.docker_service.get_docker_subnet():
+            return
+        detail = (
+            f"{CONTAINER_INTERNET_ACCESS} cannot be turned off: it requires DF_DOCKER_SUBNET "
+            "(DeepFellow Infra running in a docker container)"
+        )
+        raise HTTPException(status_code=400, detail=detail)
+
+    def _internet_access_field_default(self) -> bool:
+        """Return the preset of the install form's internet access switch: True without a docker subnet, as isolation needs one."""
+        default = self._container_internet_access_default
+        return True if default is None or not self.docker_service.get_docker_subnet() else default
+
+    def _without_stale_legacy_internet_field(self, options: InstallServiceIn) -> InstallServiceIn:
+        """Drop the removed internet access field (see `_legacy_internet_access_field`) once the option can be used instead."""
+        field = self._legacy_internet_access_field
+        if field is None or field not in options.spec or not self.docker_service.get_docker_subnet():
+            return options
+        return options.model_copy(update={"spec": {key: value for key, value in options.spec.items() if key != field}})
+
+    def _with_internet_access_default(self, options: InstallServiceIn, *, restored: bool) -> InstallServiceIn:
+        """Store the container internet access choice explicitly and drop a stale removed field that stood for it (see below)."""
+        return self._without_stale_legacy_internet_field(self._apply_internet_access_default(options, restored=restored))
+
+    def _apply_internet_access_default(self, options: InstallServiceIn, *, restored: bool) -> InstallServiceIn:
+        """Store the container internet access choice explicitly, so it never changes when a default does.
+
+        A fresh install that doesn't choose gets the service's default; a spec restored from the saved config
+        that has no choice was installed before the option existed, when every container had internet access.
+        """
+        default = self._container_internet_access_default
+        if default is None or options.spec.get(CONTAINER_INTERNET_ACCESS) not in (None, ""):
+            return options
+        # Isolation needs a docker subnet, so without one a fresh install that doesn't choose keeps internet access.
+        has_subnet = bool(self.docker_service.get_docker_subnet())
+        if not restored:
+            if self._legacy_container_internet_access(options.spec) is False:
+                # A removed option that asked for an isolated container (e.g. Ollama `mode: offline`) sent through the API.
+                if not has_subnet:
+                    detail = (
+                        f"{self.get_type()} was asked to run without container internet access (a removed option), "
+                        "which requires DF_DOCKER_SUBNET (DeepFellow Infra running in a docker container)"
+                    )
+                    raise HTTPException(status_code=400, detail=detail)
+                value = False
+            elif self._legacy_container_internet_access(options.spec) is True:
+                value = True
+            else:
+                value = default if has_subnet else True
+        elif self._legacy_container_internet_access(options.spec) is False and has_subnet:
+            value = False
+        else:
+            value = True
+            if self._legacy_container_internet_access(options.spec) is False:
+                logger.warning(
+                    f"{self.get_type()} was saved to run without container internet access, but DF_DOCKER_SUBNET is not set, "
+                    "so its container keeps internet access (Infra keeps downloading its models where the service did so before)"
+                )
+        return options.model_copy(update={"spec": {**options.spec, CONTAINER_INTERNET_ACCESS: value}})
+
+    def _legacy_container_internet_access(self, spec: Mapping[str, Any]) -> bool | None:  # noqa: ARG002
+        """Return the internet access implied by a spec saved before the option existed, or None if it implies none.
+
+        Override for a service whose old spec fields already asked for an isolated container.
+        """
+        return None
+
+    def _with_previous_internet_access(self, options: _SpecOptionsT, previous_options: _SpecOptionsT | None) -> _SpecOptionsT:
+        """Keep the installed container internet access choice when an update or edit doesn't state one, instead of reading it as on."""
+        spec = options.spec or {}
+        previous = (previous_options.spec or {}).get(CONTAINER_INTERNET_ACCESS) if previous_options else None
+        if spec.get(CONTAINER_INTERNET_ACCESS) not in (None, "") or previous in (None, ""):
+            return options
+        return options.model_copy(update={"spec": {**spec, CONTAINER_INTERNET_ACCESS: previous}})
 
     def get_unknown_spec_fields(self, spec: dict[str, Any]) -> list[str]:
         """Return the keys of `spec` that are neither a field of `get_spec()` nor a legacy key, sorted."""
@@ -1553,6 +1778,16 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             await self.service_provider.add_warning(self.get_type(), message, instance=instance)
         except Exception:
             logger.exception(f"{self.get_id(instance)} failed to record warning about unsupported saved spec fields")
+
+    async def _verify_update_container_isolation(self, options: InstallServiceIn) -> None:
+        """Run the isolation warning of `_install_instance` before update_instance tears the installation down.
+
+        Without it the warning (HTTP 400, skippable with ignore_warnings) would only surface after the uninstall,
+        killing the running container for nothing and again on every retry with ignore_warnings.
+        """
+        if self._container_internet_access_default is None:
+            return
+        await self._verify_container_isolation(parse_container_internet_access(options.spec), options.ignore_warnings)
 
     async def _validate_update_options(self, options: InstallServiceIn) -> None:
         """Validate new options before update_instance tears down the existing installation.
@@ -1873,6 +2108,11 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             old_options: InstallModelIn | None = installed_models[model_id].options if was_installed else None
             if old_options is not None:
                 new_options = self._carry_over_edited_install_options(old_options, new_options)
+                new_options = self._with_previous_internet_access(new_options, old_options)
+
+            # Checked before the uninstall, as `install_model` would only reject these after the running model is gone.
+            self._validate_container_internet_access(new_options.spec)
+            await self._verify_container_isolation(parse_container_internet_access(new_options.spec), new_options.ignore_warnings)
 
             with self._keep_gpu_allocation(instance, model_id, installed_models) as set_kept_active:
                 if was_installed:
@@ -1981,6 +2221,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         fields = self._get_model_install_fields(instance, model_id)
         if fields:
             options = options.model_copy(update={"spec": fill_spec_defaults(fields, options.spec)})
+        self._validate_container_internet_access(options.spec)
 
         async def on_success(data: InstallModelOut) -> InstallModelOut:
             if instance_failures := self._failed_models.get(instance):
@@ -2186,6 +2427,25 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         warnings = await self.docker_service.get_image_warnings(docker_image)
         if len(warnings) > 0 and not ignore_warning:
             raise HTTPException(400, " ".join(warnings))
+
+    async def _verify_container_isolation(self, internet_access: bool, ignore_warning: bool) -> None:
+        """Warn (HTTP 400, skippable with ignore_warnings) when a container without internet access can't be fully isolated.
+
+        A saved install being restored at startup is never blocked: it was accepted earlier (or predates the warning), so the
+        warnings are recorded as a service warning instead of leaving the instance unloaded.
+        """
+        if internet_access or ignore_warning:
+            return
+        warnings = await self.docker_service.get_isolation_warnings()
+        if not warnings:
+            return
+        if restoring_saved_install.get():
+            if (notes := restore_isolation_notes.get()) is not None:
+                notes.extend(warnings)
+            else:
+                self._record_warning_in_background(f"Container isolation is not complete: {'; '.join(warnings)}")
+            return
+        raise HTTPException(400, {"warnings": warnings})
 
     def get_default_docker_image_name(self) -> str | None:
         """Return the docker image this service would install by default, or None to skip the upfront platform check.

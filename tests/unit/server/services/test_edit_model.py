@@ -340,6 +340,32 @@ async def test_edit_model_install_options_logs_when_rollback_fails(svc: CustomSe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "subnet", "warnings"),
+    [
+        ({"container_internet_access": "maybe"}, "172.20.0.0/16", []),
+        ({"container_internet_access": False}, "", []),
+        ({"container_internet_access": False}, "172.20.0.0/16", ["not isolated"]),
+    ],
+)
+async def test_edit_model_install_options_checks_internet_access_before_uninstalling(
+    svc: CustomService, deps: dict[str, Any], spec: dict[str, Any], subnet: str, warnings: list[str]
+) -> None:
+    """A doomed internet access change must be rejected while the running model is still up, not after it was uninstalled."""
+    await _add_and_install(svc)
+    deps["docker_service"].get_docker_subnet.return_value = subnet
+    deps["docker_service"].get_isolation_warnings = AsyncMock(return_value=warnings)
+    deps["docker_service"].uninstall_docker.reset_mock()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await svc.edit_model_install_options("default", "my-custom", InstallModelIn(spec={"prefix": "new-prefix", **spec}))
+
+    assert exc_info.value.status_code == 400
+    deps["docker_service"].uninstall_docker.assert_not_awaited()
+    assert "my-custom" in _installed_models(svc)
+
+
+@pytest.mark.asyncio
 async def test_remove_custom_model_clears_edit_lock(svc: CustomService) -> None:
     """`_edit_locks` entries must not accumulate forever - removing a custom model should drop its
     lock, the same way `_failed_models`/`_crash_poll_state` get cleaned up elsewhere in this class."""
@@ -493,9 +519,9 @@ async def test_edit_model_install_options_reinstalls_with_carried_over_options(s
         await promise.wait()
 
     old_options, new_options = hook.call_args.args
-    assert old_options.spec == {"prefix": "my-custom"}
+    assert old_options.spec == {"prefix": "my-custom", "container_internet_access": True}
     assert new_options.spec == {"prefix": "new-prefix"}
-    assert _installed_models(svc)["my-custom"].options.spec == {"prefix": "new-prefix", "kept": "yes"}
+    assert _installed_models(svc)["my-custom"].options.spec == {"prefix": "new-prefix", "kept": "yes", "container_internet_access": True}
 
 
 async def _edit_capturing_kept_utilization(svc: CustomService, old_spec: dict[str, Any], new_spec: dict[str, Any]) -> float | None:

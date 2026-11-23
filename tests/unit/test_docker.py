@@ -2654,6 +2654,20 @@ def test_matches_for_adoption_subnet_not_attached_fails() -> None:
     assert _matches_for_adoption(inspect, options, DEFAULT_ADOPTION_IMAGE_ID) is None
 
 
+def test_matches_for_adoption_isolated_accepts_container_only_on_isolated_network() -> None:
+    options = _opts(image_port=8080, subnet="my-net", internet_access=False)
+    inspect = _adoption_inspect(ports={}, networks={"my-net-isolated": {}})
+
+    assert _matches_for_adoption(inspect, options, DEFAULT_ADOPTION_IMAGE_ID, "my-net-isolated") == -1
+
+
+def test_matches_for_adoption_isolated_rejects_container_also_on_another_network() -> None:
+    options = _opts(image_port=8080, subnet="my-net", internet_access=False)
+    inspect = _adoption_inspect(ports={}, networks={"my-net-isolated": {}, "my-net": {}})
+
+    assert _matches_for_adoption(inspect, options, DEFAULT_ADOPTION_IMAGE_ID, "my-net-isolated") is None
+
+
 def test_container_attached_to_network_true_when_present() -> None:
     assert _container_attached_to_network({"my-net": {}}, "my-net") is True
 
@@ -4438,3 +4452,481 @@ async def test_get_local_docker_image_size_returns_none_on_exception(docker_serv
         result = await docker_service.get_local_docker_image_size("nonexistent:image")
 
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_generate_docker_compose_content_without_internet_uses_isolated_network(docker_service: DockerService) -> None:
+    options = _opts(subnet="my-net", internet_access=False)
+
+    result = await docker_service.generate_docker_compose_content(options, None)
+
+    assert result["services"]["mymodel"]["networks"] == ["my-net-isolated"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert result["networks"] == {"my-net-isolated": {"external": True}}  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+@pytest.mark.asyncio
+async def test_generate_docker_compose_content_with_internet_is_unchanged(docker_service: DockerService) -> None:
+    """The default keeps the pre-existing compose file byte for byte, so installed containers are not recreated."""
+    explicit = await docker_service.generate_docker_compose_content(_opts(subnet="my-net", internet_access=True), None)
+    default = await docker_service.generate_docker_compose_content(_opts(subnet="my-net"), None)
+
+    assert explicit == default
+    assert default["networks"] == {"my-net": {"external": True}}  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+@pytest.mark.asyncio
+async def test_generate_docker_compose_content_without_internet_and_subnet_keeps_published_port(docker_service: DockerService) -> None:
+    result = await docker_service.generate_docker_compose_content(_opts(internet_access=False), 12345)
+
+    service = result["services"]["mymodel"]
+    assert service["ports"] == ["127.0.0.1:12345:8080"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert "networks" not in service
+
+
+def test_get_isolated_network_name_ignores_container_name_suffix(docker_service: DockerService) -> None:
+    docker_service.config.container_name_suffix = "_b"
+
+    assert docker_service.get_isolated_network_name("my-net") == "my-net-isolated"
+
+
+def _isolated_network_docker(existing: MagicMock | None) -> tuple[MagicMock, MagicMock, MagicMock]:
+    """Return (docker_cm, networks, network): *existing* is what networks.get returns, None means a 404."""
+    networks = MagicMock()
+    created = MagicMock()
+    created.connect = AsyncMock()
+    networks.create = AsyncMock(return_value=created)
+    networks.get = AsyncMock(return_value=existing) if existing is not None else AsyncMock(side_effect=DockerError(404, "no such network"))
+    cm, instance = _make_docker_mock()
+    instance.networks = networks
+    instance.containers.container.return_value.show = AsyncMock(return_value={"NetworkSettings": {"Networks": {}}})
+    return cm, networks, existing if existing is not None else created
+
+
+def _existing_network(*, internal: bool) -> MagicMock:
+    network = MagicMock()
+    network.show = AsyncMock(return_value={"Internal": internal})
+    network.connect = AsyncMock()
+    return network
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_creates_internal_network_and_attaches_infra(docker_service: DockerService) -> None:
+    cm, networks, network = _isolated_network_docker(None)
+
+    with patch("server.docker.Docker", return_value=cm), patch("server.docker.socket.gethostname", return_value="infra-1"):
+        name = await docker_service.ensure_isolated_network("my-net")
+
+    assert name == "my-net-isolated"
+    assert networks.create.await_args.args[0]["Internal"] is True
+    assert networks.create.await_args.args[0]["Name"] == "my-net-isolated"
+    network.connect.assert_awaited_once_with({"Container": "infra-1"})
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_hides_the_host_gateway_on_docker_28(docker_service: DockerService) -> None:
+    cm, networks, _ = _isolated_network_docker(None)
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 1))),
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    options = networks.create.await_args.args[0]["Options"]
+    assert options["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+    assert options["com.docker.network.bridge.gateway_mode_ipv6"] == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_retries_with_ipv4_isolation_only_when_the_daemon_rejects_ipv6(docker_service: DockerService) -> None:
+    cm, networks, network = _isolated_network_docker(None)
+    sent: list[dict[str, object]] = []
+
+    async def create(config: dict[str, object]) -> MagicMock:
+        sent.append(dict(config))
+        if "com.docker.network.bridge.gateway_mode_ipv6" in config["Options"]:  # type: ignore[operator]
+            raise DockerError(status=400, message="invalid ipv6 gateway mode")
+        return network
+
+    networks.create = AsyncMock(side_effect=create)
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
+    ):
+        name = await docker_service.ensure_isolated_network("my-net")
+
+    assert name == "my-net-isolated"
+    assert sent[-1]["Options"] == {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
+    network.connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_fails_instead_of_creating_it_without_gateway_isolation(docker_service: DockerService) -> None:
+    cm, networks, network = _isolated_network_docker(None)
+    networks.create = AsyncMock(side_effect=DockerError(status=400, message="invalid gateway mode"))
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
+        pytest.raises(AppError, match="rejected the gateway isolation"),
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert all("Options" in call.args[0] for call in networks.create.call_args_list)
+    network.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_does_not_downgrade_on_a_transient_daemon_error(docker_service: DockerService) -> None:
+    cm, networks, _ = _isolated_network_docker(None)
+    networks.create = AsyncMock(side_effect=DockerError(status=500, message="try again"))
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
+        pytest.raises(DockerError),
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    networks.create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_omits_gateway_mode_on_older_docker(docker_service: DockerService) -> None:
+    cm, networks, _ = _isolated_network_docker(None)
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(27, 5, 1))),
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert "Options" not in networks.create.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "warns"), [((28, 0, 0), False), ((29, 9, 2), False), ((27, 5, 1), True), (None, True)])
+async def test_get_isolation_warnings_depends_on_docker_version(
+    docker_service: DockerService, version: tuple[int, ...] | None, warns: bool
+) -> None:
+    with patch.object(docker_service, "get_server_version", AsyncMock(return_value=version)):
+        warnings = await docker_service.get_isolation_warnings()
+
+    assert bool(warnings) is warns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "cve"),
+    [
+        ((27, 5, 1), False),
+        ((26, 0, 0), False),
+        ((25, 0, 5), False),
+        ((25, 0, 4), True),
+        ((24, 0, 9), True),
+        ((23, 0, 11), False),
+        ((23, 0, 10), True),
+        ((20, 10, 0), True),
+    ],
+)
+async def test_get_isolation_warnings_mentions_the_internal_dns_leak_on_unpatched_docker(
+    docker_service: DockerService, version: tuple[int, ...], cve: bool
+) -> None:
+    with patch.object(docker_service, "get_server_version", AsyncMock(return_value=version)):
+        warnings = await docker_service.get_isolation_warnings()
+
+    assert any("CVE-2024-29018" in w for w in warnings) is cve
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "warns"), [("isolated", False), (None, True), ("nat", True)])
+async def test_get_isolation_warnings_judges_an_existing_network_by_its_gateway_mode(
+    docker_service: DockerService, mode: str | None, warns: bool
+) -> None:
+    """A network created on an old daemon stays reachable from the host after a docker upgrade, so the daemon version can't decide."""
+    options = {} if mode is None else {"com.docker.network.bridge.gateway_mode_ipv4": mode}
+    network = _existing_network(internal=True)
+    network.show = AsyncMock(return_value={"Name": "my-net-isolated", "Internal": True, "Options": options})
+    cm, _, _ = _isolated_network_docker(network)
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_docker_subnet", return_value="my-net"),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(29, 0, 0))),
+    ):
+        warnings = await docker_service.get_isolation_warnings()
+
+    assert bool(warnings) is warns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("raw", "expected"), [("29.9.2", (29, 9, 2)), ("28.0", (28, 0, 0)), ("27.3.1-ce", (27, 3, 1)), ("", None)])
+async def test_get_server_version_parses_daemon_version(docker_service: DockerService, raw: str, expected: tuple[int, ...] | None) -> None:
+    cm, _, _ = _isolated_network_docker(None)
+    cm.__aenter__.return_value.version = AsyncMock(return_value={"Version": raw})
+
+    with patch("server.docker.Docker", return_value=cm):
+        assert await docker_service.get_server_version() == expected
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_gives_infra_its_aliases_from_the_subnet(docker_service: DockerService) -> None:
+    cm, _, network = _isolated_network_docker(None)
+    show = {"NetworkSettings": {"Networks": {"my-net": {"Aliases": ["infra", "abc123def456"]}}}}
+    cm.__aenter__.return_value.containers.container.return_value.show = AsyncMock(return_value=show)
+
+    with patch("server.docker.Docker", return_value=cm), patch("server.docker.socket.gethostname", return_value="abc123def456"):
+        await docker_service.ensure_isolated_network("my-net")
+
+    network.connect.assert_awaited_once_with({"Container": "abc123def456", "EndpointConfig": {"Aliases": ["infra"]}})
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_attaches_infra_without_aliases_when_it_cannot_be_inspected(docker_service: DockerService) -> None:
+    cm, _, network = _isolated_network_docker(None)
+    cm.__aenter__.return_value.containers.container.return_value.show = AsyncMock(side_effect=DockerError(404, "no such container"))
+
+    with patch("server.docker.Docker", return_value=cm), patch("server.docker.socket.gethostname", return_value="infra-1"):
+        await docker_service.ensure_isolated_network("my-net")
+
+    network.connect.assert_awaited_once_with({"Container": "infra-1"})
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_reuses_existing_network(docker_service: DockerService) -> None:
+    existing = _existing_network(internal=True)
+    cm, networks, _ = _isolated_network_docker(existing)
+
+    with patch("server.docker.Docker", return_value=cm):
+        await docker_service.ensure_isolated_network("my-net")
+
+    networks.create.assert_not_awaited()
+    existing.connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_rejects_non_internal_network_of_same_name(docker_service: DockerService) -> None:
+    cm, _, _ = _isolated_network_docker(_existing_network(internal=False))
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(AppError, match="not internal"):
+        await docker_service.ensure_isolated_network("my-net")
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_is_idempotent_when_infra_is_already_attached(docker_service: DockerService) -> None:
+    existing = _existing_network(internal=True)
+    existing.connect = AsyncMock(side_effect=DockerError(403, "endpoint with name infra already exists in network my-net-isolated"))
+    cm, _, _ = _isolated_network_docker(existing)
+
+    with patch("server.docker.Docker", return_value=cm):
+        assert await docker_service.ensure_isolated_network("my-net") == "my-net-isolated"
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_uses_the_network_created_concurrently_on_conflict(docker_service: DockerService) -> None:
+    created_elsewhere = _existing_network(internal=True)
+    cm, networks, _ = _isolated_network_docker(None)
+    networks.get = AsyncMock(side_effect=[DockerError(404, "no such network"), created_elsewhere])
+    networks.create = AsyncMock(side_effect=DockerError(409, "network with name my-net-isolated already exists"))
+
+    with patch("server.docker.Docker", return_value=cm):
+        assert await docker_service.ensure_isolated_network("my-net") == "my-net-isolated"
+
+    created_elsewhere.connect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_reraises_conflict_when_network_still_missing(docker_service: DockerService) -> None:
+    cm, networks, _ = _isolated_network_docker(None)
+    networks.get = AsyncMock(side_effect=DockerError(404, "no such network"))
+    networks.create = AsyncMock(side_effect=DockerError(409, "network with name my-net-isolated already exists"))
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(DockerError) as exc:
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert exc.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_reraises_other_create_errors(docker_service: DockerService) -> None:
+    cm, networks, _ = _isolated_network_docker(None)
+    networks.get = AsyncMock(side_effect=DockerError(404, "no such network"))
+    networks.create = AsyncMock(side_effect=DockerError(500, "boom"))
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(DockerError) as exc:
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert exc.value.status == 500
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_explains_unknown_infra_container(docker_service: DockerService) -> None:
+    existing = _existing_network(internal=True)
+    existing.connect = AsyncMock(side_effect=DockerError(404, "No such container: custom-host"))
+    cm, _, _ = _isolated_network_docker(existing)
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch("server.docker.socket.gethostname", return_value="custom-host"),
+        pytest.raises(AppError, match="default hostname"),
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_propagates_other_connect_errors(docker_service: DockerService) -> None:
+    existing = _existing_network(internal=True)
+    existing.connect = AsyncMock(side_effect=DockerError(500, "boom"))
+    cm, _, _ = _isolated_network_docker(existing)
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(DockerError):
+        await docker_service.ensure_isolated_network("my-net")
+
+
+@pytest.mark.asyncio
+async def test_reconnect_to_isolated_network_reattaches_infra(docker_service: DockerService) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    existing = _existing_network(internal=True)
+    cm, _, _ = _isolated_network_docker(existing)
+
+    with patch("server.docker.Docker", return_value=cm), patch("server.docker.socket.gethostname", return_value="infra-2"):
+        await docker_service.reconnect_to_isolated_network()
+
+    existing.connect.assert_awaited_once_with({"Container": "infra-2"})
+
+
+@pytest.mark.asyncio
+async def test_reconnect_to_isolated_network_refuses_a_network_that_is_not_internal(docker_service: DockerService) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    existing = _existing_network(internal=False)
+    cm, _, _ = _isolated_network_docker(existing)
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(AppError, match="not internal"):
+        await docker_service.reconnect_to_isolated_network()
+
+    existing.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_to_isolated_network_does_nothing_without_the_network(docker_service: DockerService) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    cm, networks, _ = _isolated_network_docker(None)
+
+    with patch("server.docker.Docker", return_value=cm):
+        await docker_service.reconnect_to_isolated_network()
+
+    networks.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_to_isolated_network_does_nothing_without_subnet(docker_service: DockerService) -> None:
+    with patch("server.docker.Docker") as docker_cls:
+        await docker_service.reconnect_to_isolated_network()
+
+    docker_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_install_and_run_docker_prepares_isolated_network_before_start(docker_service: DockerService, tmp_path: Path) -> None:
+    options = _opts(subnet="my-net", internet_access=False)
+
+    with (
+        patch.object(docker_service, "get_docker_compose_file_path", return_value=tmp_path / "compose.yaml"),
+        patch.object(docker_service, "ensure_isolated_network", new_callable=AsyncMock) as ensure,
+        patch.object(docker_service, "is_docker_compose_running", new_callable=AsyncMock, return_value=True),
+        patch.object(docker_service, "has_docker_compose_difference", new_callable=AsyncMock, return_value=(False, None)),
+        patch.object(docker_service, "is_docker_compose_healthy", new_callable=AsyncMock, return_value=True),
+    ):
+        await docker_service.install_and_run_docker(options)
+
+    ensure.assert_awaited_once_with("my-net")
+
+
+@pytest.mark.asyncio
+async def test_install_and_run_docker_with_internet_does_not_touch_isolated_network(docker_service: DockerService, tmp_path: Path) -> None:
+    with (
+        patch.object(docker_service, "get_docker_compose_file_path", return_value=tmp_path / "compose.yaml"),
+        patch.object(docker_service, "ensure_isolated_network", new_callable=AsyncMock) as ensure,
+        patch.object(docker_service, "is_docker_compose_running", new_callable=AsyncMock, return_value=True),
+        patch.object(docker_service, "has_docker_compose_difference", new_callable=AsyncMock, return_value=(False, None)),
+        patch.object(docker_service, "is_docker_compose_healthy", new_callable=AsyncMock, return_value=True),
+    ):
+        await docker_service.install_and_run_docker(_opts(subnet="my-net"))
+
+    ensure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_install_and_run_docker_without_internet_and_subnet_raises(docker_service: DockerService, tmp_path: Path) -> None:
+    with (
+        patch.object(docker_service, "get_docker_compose_file_path", return_value=tmp_path / "compose.yaml"),
+        patch.object(docker_service, "ensure_isolated_network", new_callable=AsyncMock) as ensure,
+        pytest.raises(AppError, match="DF_DOCKER_SUBNET"),
+    ):
+        await docker_service.install_and_run_docker(_opts(internet_access=False))
+
+    ensure.assert_not_awaited()
+
+
+def test_matches_for_adoption_requires_attachment_to_the_given_network() -> None:
+    options = _opts(subnet="my-net", internet_access=False)
+    inspect_data = {
+        "Image": "sha256:abc",
+        "State": {"Status": "running"},
+        "Config": {"Env": []},
+        "HostConfig": {},
+        "NetworkSettings": {"Networks": {"my-net": {}}},
+    }
+
+    assert docker_mod._matches_for_adoption(inspect_data, options, "sha256:abc", "my-net-isolated") is None  # pyright: ignore[reportPrivateUsage]
+    inspect_data["NetworkSettings"] = {"Networks": {"my-net-isolated": {}}}
+    assert docker_mod._matches_for_adoption(inspect_data, options, "sha256:abc", "my-net-isolated") == -1  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_propagates_lookup_errors_other_than_not_found(docker_service: DockerService) -> None:
+    cm, instance = _make_docker_mock()
+    instance.networks.get = AsyncMock(side_effect=DockerError(500, "daemon error"))
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(DockerError):
+        await docker_service.ensure_isolated_network("my-net")
+
+    instance.networks.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_to_isolated_network_propagates_lookup_errors_other_than_not_found(docker_service: DockerService) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    cm, instance = _make_docker_mock()
+    instance.networks.get = AsyncMock(side_effect=DockerError(500, "daemon error"))
+
+    with patch("server.docker.Docker", return_value=cm), pytest.raises(DockerError):
+        await docker_service.reconnect_to_isolated_network()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [DockerError(500, "daemon error"), RuntimeError("boom")])
+async def test_get_existing_isolated_network_details_returns_none_when_inspect_fails(
+    docker_service: DockerService, error: Exception
+) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    cm, instance = _make_docker_mock()
+    instance.networks.get = AsyncMock(side_effect=error)
+
+    with patch("server.docker.Docker", return_value=cm):
+        assert await docker_service._get_existing_isolated_network_details() is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_get_existing_isolated_network_details_returns_none_without_warning_when_not_found(
+    docker_service: DockerService,
+) -> None:
+    docker_service.config.docker_subnet = "my-net"
+    cm, instance = _make_docker_mock()
+    instance.networks.get = AsyncMock(side_effect=DockerError(status=404, message="network not found"))
+
+    with patch("server.docker.Docker", return_value=cm), patch("server.docker.logger") as mock_logger:
+        assert await docker_service._get_existing_isolated_network_details() is None  # pyright: ignore[reportPrivateUsage]
+
+    mock_logger.warning.assert_not_called()
