@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import aiofiles
+from pydantic import BaseModel
 
 from server.utils.core import positive_context_window_or_none
 from server.utils.vram_calculator import ArchParams
@@ -100,6 +101,159 @@ def _parse_gguf_metadata(data: bytes) -> dict[str, Any]:
         except Exception:
             break
     return metadata
+
+
+class GgufTruncatedError(ValueError):
+    """The chunk ends before the end of the tensor table; the caller reads a longer chunk."""
+
+
+class GgufTensor(BaseModel):
+    name: str
+    dims: tuple[int, ...]
+    type: int
+    offset: int
+    nbytes: int
+
+
+class GgufHeader(BaseModel):
+    """The structure of a GGUF file: metadata, the length of its arrays and the tensor table."""
+
+    version: int
+    file_size: int
+    # Scalars, strings other than tokenizer data and numeric arrays of up to `_GGUF_MAX_KEPT_ARRAY` items.
+    metadata: dict[str, Any]
+    # The length of every array (the vocabulary is `tokenizer.ggml.tokens`), also of the ones not kept.
+    array_lengths: dict[str, int]
+    tensors: list[GgufTensor]
+    data_start: int
+
+    @property
+    def architecture(self) -> str | None:
+        """The `general.architecture` key."""
+        arch = self.metadata.get("general.architecture")
+        return arch if isinstance(arch, str) else None
+
+    def tensor(self, name: str) -> GgufTensor | None:
+        """Return the tensor with that name, if the file has it."""
+        return next((t for t in self.tensors if t.name == name), None)
+
+    @property
+    def token_embedding(self) -> GgufTensor | None:
+        """The token table."""
+        return self.tensor("token_embd.weight")
+
+    @property
+    def output_is_tied(self) -> bool:
+        """True when the file has no output matrix of its own, so the engine uses the token table for it."""
+        return self.tensor("output.weight") is None
+
+
+_GGUF_MAX_KEPT_ARRAY = 256
+_GGUF_MAX_KEPT_STRING = 200
+_GGUF_DEFAULT_ALIGNMENT = 32
+_GGUF_STRING_TYPE = 8
+_GGUF_ARRAY_TYPE = 9
+_GGUF_NUMERIC_FMTS: dict[int, str] = {**_GGUF_SCALAR_FMTS, 7: "<?"}
+
+
+def _read_gguf_string(data: bytes, offset: int) -> tuple[str, int]:
+    length = struct.unpack_from("<Q", data, offset)[0]
+    end = offset + 8 + length
+    if end > len(data):
+        raise GgufTruncatedError
+    return data[offset + 8 : end].decode("utf-8", errors="replace"), end
+
+
+def _read_gguf_array(data: bytes, offset: int) -> tuple[list[Any] | None, int, int]:
+    """Read an array and return its items when they are few and numeric, its length and the next offset."""
+    item_type, count = struct.unpack_from("<IQ", data, offset)
+    offset += 12
+    if item_type == _GGUF_STRING_TYPE:
+        for _ in range(count):
+            _, offset = _read_gguf_string(data, offset)
+        return None, count, offset
+    fmt = _GGUF_NUMERIC_FMTS.get(item_type)
+    if fmt is None:
+        msg = f"Unsupported GGUF array item type: {item_type}"
+        raise ValueError(msg)
+    end = offset + count * struct.calcsize(fmt)
+    if end > len(data):
+        raise GgufTruncatedError
+    if count > _GGUF_MAX_KEPT_ARRAY:
+        return None, count, end
+    return list(struct.unpack_from(f"<{count}{fmt[1]}", data, offset)), count, end
+
+
+def _read_gguf_metadata(data: bytes, offset: int, n_kv: int) -> tuple[dict[str, Any], dict[str, int], int]:
+    metadata: dict[str, Any] = {}
+    array_lengths: dict[str, int] = {}
+    for _ in range(n_kv):
+        key, offset = _read_gguf_string(data, offset)
+        val_type = struct.unpack_from("<I", data, offset)[0]
+        offset += 4
+        if val_type == _GGUF_ARRAY_TYPE:
+            items, count, offset = _read_gguf_array(data, offset)
+            array_lengths[key] = count
+            if items is not None:
+                metadata[key] = items
+        elif val_type == _GGUF_STRING_TYPE:
+            text, offset = _read_gguf_string(data, offset)
+            if not key.startswith("tokenizer.") and len(text) < _GGUF_MAX_KEPT_STRING:
+                metadata[key] = text
+        else:
+            fmt = _GGUF_NUMERIC_FMTS.get(val_type)
+            if fmt is None:
+                msg = f"Unknown GGUF value type: {val_type}"
+                raise ValueError(msg)
+            metadata[key], offset = struct.unpack_from(fmt, data, offset)[0], offset + struct.calcsize(fmt)
+    return metadata, array_lengths, offset
+
+
+def _read_gguf_tensor_table(data: bytes, offset: int, n_tensors: int) -> tuple[list[tuple[str, tuple[int, ...], int, int]], int]:
+    raw: list[tuple[str, tuple[int, ...], int, int]] = []
+    for _ in range(n_tensors):
+        name, offset = _read_gguf_string(data, offset)
+        n_dims = struct.unpack_from("<I", data, offset)[0]
+        dims = struct.unpack_from(f"<{n_dims}Q", data, offset + 4)
+        offset += 4 + 8 * n_dims
+        tensor_type, tensor_offset = struct.unpack_from("<IQ", data, offset)
+        offset += 12
+        raw.append((name, dims, tensor_type, tensor_offset))
+    return raw, offset
+
+
+def parse_gguf_header(data: bytes, file_size: int) -> GgufHeader:
+    """Parse the metadata and the tensor table of a GGUF file from its first bytes.
+
+    `file_size` is the size of the whole file: a tensor's size is the distance to the next tensor's offset
+    (the last one runs to the end of the file), which holds for every tensor type including the ones not known here.
+    Raises `GgufTruncatedError` when `data` ends before the tensor table does, and `ValueError` for anything that is not GGUF or
+    has an alignment that is not a positive integer.
+    Spec: https://github.com/ggerganov/ggml/blob/master/docs/gguf.md
+    """
+    if data[:4] != b"GGUF":
+        msg = "Not a GGUF file"
+        raise ValueError(msg)
+    try:
+        version, n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            msg = f"Unsupported GGUF version: {version}"
+            raise ValueError(msg)
+        metadata, array_lengths, offset = _read_gguf_metadata(data, 24, n_kv)
+        raw, offset = _read_gguf_tensor_table(data, offset, n_tensors)
+    except struct.error as exc:
+        raise GgufTruncatedError from exc
+    alignment = metadata.get("general.alignment", _GGUF_DEFAULT_ALIGNMENT)
+    if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment <= 0:
+        msg = f"Invalid general.alignment: {alignment!r}"
+        raise ValueError(msg)
+    data_start = (offset + alignment - 1) // alignment * alignment
+    ends = sorted({t[3] for t in raw})
+    end_of = {start: (ends[i + 1] if i + 1 < len(ends) else file_size - data_start) for i, start in enumerate(ends)}
+    tensors = [GgufTensor(name=n, dims=d, type=t, offset=o, nbytes=end_of[o] - o) for n, d, t, o in raw]
+    return GgufHeader(
+        version=version, file_size=file_size, metadata=metadata, array_lengths=array_lengths, tensors=tensors, data_start=data_start
+    )
 
 
 async def get_gguf_arch_params(file_path: Path | str) -> ArchParams | None:

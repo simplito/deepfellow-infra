@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
 import time
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from server.services.llamacpp_service import LLamacppOptions, LLamacppService
-from server.utils.vram_calculator import ArchParams
+from server.models.registries import GgufFileFacts, GgufStructure
+from server.services.llamacpp_estimate import estimate_llamacpp
+from server.services.llamacpp_service import LlamacppModel, LLamacppOptions, LLamacppService
+from server.utils.hardware import AmdGpuInfo, HardwarePartInfo, IntelGpuInfo, NvidiaGpuInfo
 
 
 @pytest.mark.parametrize(
@@ -47,124 +48,83 @@ def test_parse_llamacpp_vram_mib(raw: str, expected: float):
     assert result == expected
 
 
-ARCH = ArchParams(
-    hidden_size=4096,
-    num_attention_heads=32,
-    num_key_value_heads=8,
-    num_hidden_layers=32,
-)
+_STRUCTURE = GgufStructure(arch="llama", context_length=8192, block_count=4, embedding_length=256, head_count=8, head_count_kv=2)
+_FACTS = GgufFileFacts(file_bytes=110 * 2**20, tensor_bytes=100 * 2**20, token_embd_bytes=20 * 2**20, output_tied=True)
 
 
-def _make_service_with_model(
-    model_path: Path,
-    context_window: int | None = 4096,
-    options: LLamacppOptions | None = None,
+def _make_service_with_catalogue_model(
+    model: LlamacppModel | None = None, options: LLamacppOptions | None = None, *, gpu: bool = True
 ) -> LLamacppService:
-    model_info = MagicMock()
-    model_info.model_path = model_path
-    model_info.context_window = context_window
     installed_info = MagicMock()
-    installed_info.models = {"my-model": model_info}
+    installed_info.models = {}
     installed_info.parsed_options = options or LLamacppOptions()
     svc = object.__new__(LLamacppService)
+    svc.models = {
+        "inst": {
+            "my-model": model
+            or LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=_STRUCTURE, facts=_FACTS)
+        }
+    }
     svc.get_instance_installed_info = MagicMock(return_value=installed_info)
+    svc.get_specified_hardware_parts = MagicMock(return_value=[NvidiaGpuInfo(name="RTX", vram="16GB", id=0)] if gpu else [MagicMock()])
     return svc
 
 
-@pytest.mark.asyncio
-@patch("server.services.llamacpp_service.get_gguf_arch_params", new_callable=AsyncMock)
-@patch("server.services.llamacpp_service.estimate_vram_gb")
-async def test_get_vram_estimate_returns_value(mock_estimate: MagicMock, mock_arch: AsyncMock):
-    model_path = MagicMock(spec=Path)
-    model_path.stat.return_value.st_size = 8 * 1024**3
-    mock_arch.return_value = ARCH
-    mock_estimate.return_value = 9.5
-    ctx_size = 4096
-    svc = _make_service_with_model(model_path, context_window=ctx_size)
+def test_get_catalog_estimate_is_the_profile_figure_of_the_stored_facts() -> None:
+    svc = _make_service_with_catalogue_model()
 
-    result = await svc._get_vram_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
+    result = svc._get_catalog_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
 
-    assert result == 9.5
-    assert mock_arch.call_count == 1
-    assert mock_arch.call_args.args[0] == model_path
-    mock_estimate.assert_called_once_with(ARCH, 8 * 1024**3, ctx_size, 16, 1)
+    assert result == estimate_llamacpp(_STRUCTURE, _FACTS, on_gpu=True).gib
+    assert result is not None
 
 
-@pytest.mark.asyncio
-@patch("server.services.llamacpp_service.get_gguf_arch_params", new_callable=AsyncMock)
-@patch("server.services.llamacpp_service.estimate_vram_gb")
-async def test_get_vram_estimate_uses_cache_type_and_parallel(mock_estimate: MagicMock, mock_arch: AsyncMock):
-    model_path = MagicMock(spec=Path)
-    model_path.stat.return_value.st_size = 8 * 1024**3
-    mock_arch.return_value = ARCH
-    mock_estimate.return_value = 7.0
-    options = LLamacppOptions(kv_cache_type="q8_0", num_parallel=4)
-    svc = _make_service_with_model(model_path, context_window=2048, options=options)
+def test_get_catalog_estimate_on_a_cpu_instance_is_the_cpu_figure() -> None:
+    svc = _make_service_with_catalogue_model(gpu=False)
 
-    await svc._get_vram_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
+    result = svc._get_catalog_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
 
-    mock_estimate.assert_called_once_with(ARCH, 8 * 1024**3, 2048, 8, 4)
+    assert result == estimate_llamacpp(_STRUCTURE, _FACTS, on_gpu=False).gib
 
 
-@pytest.mark.asyncio
-async def test_get_vram_estimate_unknown_model_returns_none():
-    installed_info = MagicMock()
-    installed_info.models = {}
-    svc = object.__new__(LLamacppService)
-    svc.get_instance_installed_info = MagicMock(return_value=installed_info)
+def test_get_catalog_estimate_ignores_the_settings_of_the_instance() -> None:
+    default = _make_service_with_catalogue_model()
+    changed = _make_service_with_catalogue_model(options=LLamacppOptions(kv_cache_type="q8_0", num_parallel=4))
 
-    result = await svc._get_vram_estimate("inst", "missing-model")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is None
+    assert changed._get_catalog_estimate("inst", "my-model") == default._get_catalog_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.asyncio
-@patch("server.services.llamacpp_service.get_gguf_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_no_arch_returns_none(mock_arch: AsyncMock):
-    model_path = MagicMock(spec=Path)
-    mock_arch.return_value = None
-    svc = _make_service_with_model(model_path)
+@pytest.mark.parametrize(
+    "model",
+    [
+        LlamacppModel(url="https://example.com/m.gguf", size="1GB", custom="my-model", structure=_STRUCTURE, facts=_FACTS),
+        LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=_STRUCTURE),
+        LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", facts=_FACTS),
+        LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB"),
+    ],
+    ids=["custom model", "no facts", "no structure", "neither"],
+)
+def test_get_catalog_estimate_is_none_without_facts_or_for_a_custom_model(model: LlamacppModel) -> None:
+    assert _make_service_with_catalogue_model(model)._get_catalog_estimate("inst", "my-model") is None  # pyright: ignore[reportPrivateUsage]
 
-    result = await svc._get_vram_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
 
-    assert result is None
+def test_get_catalog_estimate_of_an_unknown_model_is_none() -> None:
+    assert _make_service_with_catalogue_model()._get_catalog_estimate("inst", "missing-model") is None  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.asyncio
 @patch("server.services.llamacpp_service.logger")
-@patch("server.services.llamacpp_service.get_gguf_arch_params", new_callable=AsyncMock)
-@patch("server.services.llamacpp_service.estimate_vram_gb")
-async def test_get_vram_estimate_returns_none_and_logs_when_estimate_raises(
-    mock_estimate: MagicMock,
-    mock_arch: AsyncMock,
-    mock_logger: MagicMock,
-):
-    model_path = MagicMock(spec=Path)
-    model_path.stat.return_value.st_size = 8 * 1024**3
-    mock_arch.return_value = ARCH
-    mock_estimate.side_effect = TypeError("unsupported operand type(s) for /: 'int' and 'NoneType'")
-    svc = _make_service_with_model(model_path)
+@patch("server.services.llamacpp_service.estimate_llamacpp")
+def test_an_entry_whose_estimate_raises_is_built_without_figures_and_logs_it(mock_estimate: MagicMock, mock_logger: MagicMock) -> None:
+    mock_estimate.side_effect = TypeError("broken")
+    url = "https://huggingface.co/o/m/resolve/main/m.gguf"
 
-    result = await svc._get_vram_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
+    model = LlamacppModel(url=url, size="1GB", structure=_STRUCTURE, facts=_FACTS)
 
-    assert result is None
-    assert mock_logger.debug.call_count == 1
+    assert (model.estimate_gib(on_gpu=True), model.estimate_gib(on_gpu=False)) == (None, None)
+    assert mock_logger.debug.call_count == 2
     assert mock_logger.warning.call_count == 0
-    assert "my-model" in mock_logger.debug.call_args.args
+    assert url in mock_logger.debug.call_args.args
     assert mock_logger.debug.call_args.kwargs == {"exc_info": True}
-
-
-@pytest.mark.asyncio
-@patch("server.services.llamacpp_service.get_gguf_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_missing_file_returns_none(mock_arch: AsyncMock):
-    model_path = MagicMock(spec=Path)
-    model_path.stat.side_effect = FileNotFoundError
-    mock_arch.return_value = ARCH
-    svc = _make_service_with_model(model_path)
-
-    result = await svc._get_vram_estimate("inst", "my-model")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is None
 
 
 def _make_service_with_container(container_name: str) -> LLamacppService:
@@ -267,3 +227,48 @@ async def test_get_docker_logs_cache_expired_calls_run_command(mock_utils: Magic
 
     assert result == "new log"
     mock_utils.run_command.assert_called_once()
+
+
+def test_get_catalog_estimate_is_none_when_the_hardware_of_the_instance_cannot_be_told() -> None:
+    svc = _make_service_with_catalogue_model()
+    svc.get_instance_installed_info = MagicMock(side_effect=KeyError("inst"))
+
+    assert svc._instance_runs_on_gpu("inst") is None  # pyright: ignore[reportPrivateUsage]
+    assert svc._get_catalog_estimate("inst", "my-model") is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        ([MagicMock()], False),
+        ([NvidiaGpuInfo(name="RTX", vram="16GB", id=0)], True),
+        ([NvidiaGpuInfo(name="RTX", vram="16GB", id=0), NvidiaGpuInfo(name="RTX", vram="16GB", id=1)], True),
+        ([IntelGpuInfo(name="Arc", vram="16GB", id=0)], None),
+        ([AmdGpuInfo(name="RX", vram="16GB")], None),
+        ([NvidiaGpuInfo(name="RTX", vram="16GB", id=0), IntelGpuInfo(name="Arc", vram="16GB", id=0)], None),
+    ],
+)
+def test_only_an_instance_on_nvidia_cards_or_on_a_cpu_gets_a_figure(parts: list[HardwarePartInfo], expected: bool | None) -> None:
+    svc = _make_service_with_catalogue_model()
+    svc.get_specified_hardware_parts = MagicMock(return_value=parts)
+
+    assert svc._instance_runs_on_gpu("inst") is expected  # pyright: ignore[reportPrivateUsage]
+    assert (svc._get_catalog_estimate("inst", "my-model") is None) is (expected is None)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_figures_of_a_catalogue_entry_are_worked_out_when_it_is_built() -> None:
+    with patch("server.services.llamacpp_service.estimate_llamacpp", wraps=estimate_llamacpp) as estimate:
+        model = LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=_STRUCTURE, facts=_FACTS)
+        gpu, cpu = model.estimate_gib(on_gpu=True), model.estimate_gib(on_gpu=False)
+
+    assert estimate.call_count == 2
+    assert gpu is not None
+    assert cpu is not None
+    assert gpu > cpu
+
+
+def test_an_entry_without_facts_and_a_custom_model_are_built_without_figures() -> None:
+    url = "https://huggingface.co/o/m/resolve/main/m.gguf"
+
+    assert LlamacppModel(url=url, size="1GB").estimate_gib(on_gpu=True) is None
+    assert LlamacppModel(url=url, size="1GB", custom="m", structure=_STRUCTURE, facts=_FACTS).estimate_gib(on_gpu=False) is None

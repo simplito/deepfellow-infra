@@ -12,12 +12,13 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from scripts.get_llamacpp_models import DegradedFetchError
+from scripts.get_llamacpp_models import DegradedFetchError, size_label
 from server.docker import ContainerStatus
 from server.models.models import InstallModelIn, ListModelsFilters, UninstallModelIn
-from server.models.registries import LlamacppRegistryEntry
+from server.models.registries import GgufFileFacts, GgufStructure, LlamacppRegistryEntry
 from server.models.services import InstallServiceIn, UninstallServiceIn
 from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.llamacpp_estimate import estimate_llamacpp
 from server.services.llamacpp_service import (
     DownloadedInfo,
     InstalledInfo,
@@ -458,6 +459,119 @@ async def test_list_models_filters_installed_only(svc: LLamacppService) -> None:
 
     assert len(result.list) >= 1
     assert all(bool(m.installed) for m in result.list)
+
+
+_CATALOGUE_STRUCTURE = GgufStructure(arch="llama", context_length=8192, block_count=4, embedding_length=256, head_count=8, head_count_kv=2)
+_CATALOGUE_FACTS = GgufFileFacts(file_bytes=110 * 2**20, tensor_bytes=100 * 2**20, token_embd_bytes=20 * 2**20, output_tied=True)
+
+
+@pytest.mark.asyncio
+async def test_cold_listing_gives_a_model_that_is_not_installed_its_stored_figure_and_makes_no_request(svc: LLamacppService) -> None:
+    svc.instances_info["default"].installed = _make_installed_info(svc)
+    svc.models["default"] = {
+        "with-facts": LlamacppModel(
+            url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=_CATALOGUE_STRUCTURE, facts=_CATALOGUE_FACTS
+        ),
+        "no-facts": LlamacppModel(url="https://huggingface.co/o/n/resolve/main/n.gguf", size="1GB"),
+        "custom": LlamacppModel(
+            url="https://example.com/c.gguf", size="1GB", custom="custom", structure=_CATALOGUE_STRUCTURE, facts=_CATALOGUE_FACTS
+        ),
+    }
+
+    with patch("aiohttp.ClientSession", side_effect=AssertionError("a network request was made")):
+        result = await svc.list_models("default", ListModelsFilters())
+        single = await svc.get_model("default", "with-facts")
+
+    figures = {m.id: m.vram_estimate_gb for m in result.list}
+    assert figures["with-facts"] == estimate_llamacpp(_CATALOGUE_STRUCTURE, _CATALOGUE_FACTS, on_gpu=False).gib
+    assert figures["with-facts"] is not None
+    assert (figures["no-facts"], figures["custom"]) == (None, None)
+    assert single.vram_estimate_gb == figures["with-facts"]
+
+
+@pytest.mark.asyncio
+async def test_listing_after_a_refresh_gives_the_added_entry_no_figure_and_keeps_the_figure_of_the_known_one(
+    svc: LLamacppService, tmp_path: Path
+) -> None:
+    facts = _CATALOGUE_FACTS.model_dump(exclude_none=True)
+    url = "https://huggingface.co/org/model/resolve/main/model-Q8_0.gguf"
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static" / "llamacpp-min.json").write_text(
+        json.dumps(
+            {
+                "llms": [{"name": "org/model-q8-0", "url": url, "size": size_label(facts["file_bytes"]), "facts": facts}],
+                "structures": {"org/model": _CATALOGUE_STRUCTURE.model_dump(exclude_none=True)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fetched = [
+        LlamacppRegistryEntry(name="org/model-q8-0", url=url, size=size_label(facts["file_bytes"])),
+        LlamacppRegistryEntry(name="org/model-q4-0", url=url.replace("Q8_0", "Q4_0"), size="1.1GB"),
+    ]
+    svc.instances_info["default"].installed = _make_installed_info(svc)
+
+    original_models = dict(_const.models)
+    try:
+        with (
+            patch("server.services.llamacpp_service.model_catalog_refresh.catalog_refresh_supported", True),
+            patch("server.services.llamacpp_service.get_main_dir", return_value=tmp_path),
+            patch("server.services.llamacpp_service.fetch_llamacpp_entries", new=AsyncMock(return_value=fetched)),
+        ):
+            promise = await svc.refresh_catalog()
+            await promise.wait()
+        result = await svc.list_models("default", ListModelsFilters())
+    finally:
+        _const.models = original_models
+
+    figures = {m.id: m.vram_estimate_gb for m in result.list}
+    assert figures["org/model-q8-0"] == estimate_llamacpp(_CATALOGUE_STRUCTURE, _CATALOGUE_FACTS, on_gpu=False).gib
+    assert figures["org/model-q4-0"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_released_crashed_catalogue_model_reports_no_live_figure_and_the_figure_of_its_entry(
+    svc: LLamacppService, deps: dict[str, Any]
+) -> None:
+    installed = _make_installed_info(svc)
+    installed.models["m1"] = _make_model_installed_info("m1")
+    svc.instances_info["default"].installed = installed
+    svc.models["default"] = {
+        "m1": LlamacppModel(
+            url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=_CATALOGUE_STRUCTURE, facts=_CATALOGUE_FACTS
+        )
+    }
+    deps["docker_service"].uninstall_docker = AsyncMock()
+    entry_figure = estimate_llamacpp(_CATALOGUE_STRUCTURE, _CATALOGUE_FACTS, on_gpu=False).gib
+
+    with (
+        patch.object(svc, "_get_vram_from_logs", new_callable=AsyncMock, return_value=3.21),
+        patch.object(svc, "_save", new_callable=AsyncMock),
+    ):
+        before = await svc.get_model("default", "m1")
+        await svc._release_dead_model("default", installed, "m1", installed.models["m1"])  # pyright: ignore[reportPrivateUsage]
+        after = await svc.get_model("default", "m1")
+
+    assert (before.is_loaded, before.vram_estimate_gb) == (True, 3.21)
+    assert (after.is_loaded, after.vram_estimate_gb) == (False, entry_figure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [{"causal": False}, {"kv_lora_rank": 512}, {"arch": "phi3"}, {"arch": "unknown-window", "sliding_window": 128}],
+    ids=["encoder", "latent attention", "architecture without a measurement", "window model with no known pattern"],
+)
+async def test_listing_gives_null_for_every_gate_case(svc: LLamacppService, overrides: dict[str, Any]) -> None:
+    svc.instances_info["default"].installed = _make_installed_info(svc)
+    structure = _CATALOGUE_STRUCTURE.model_copy(update=overrides)
+    svc.models["default"] = {
+        "m1": LlamacppModel(url="https://huggingface.co/o/m/resolve/main/m.gguf", size="1GB", structure=structure, facts=_CATALOGUE_FACTS)
+    }
+
+    result = await svc.list_models("default", ListModelsFilters())
+
+    assert [m.vram_estimate_gb for m in result.list] == [None]
 
 
 @pytest.mark.asyncio
@@ -1283,12 +1397,24 @@ async def test_get_cached_vram_estimate_from_logs_non_none(svc: LLamacppService)
 async def test_get_cached_vram_estimate_stores_in_cache_when_estimate_available(svc: LLamacppService) -> None:
     with (
         patch.object(svc, "_get_vram_from_logs", new_callable=AsyncMock, return_value=None),  # pyright: ignore[reportPrivateUsage]
-        patch.object(svc, "_get_vram_estimate", new_callable=AsyncMock, return_value=2.0),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "_get_catalog_estimate", return_value=2.0),  # pyright: ignore[reportPrivateUsage]
     ):
         result = await svc._get_cached_vram_estimate("default", "test-model", is_loaded=True)  # pyright: ignore[reportPrivateUsage]
 
     assert result == 2.0
     assert svc._vram_cache[("default", "test-model")] == 2.0  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_get_cached_vram_estimate_is_not_cached_when_there_is_no_figure(svc: LLamacppService) -> None:
+    with (
+        patch.object(svc, "_get_vram_from_logs", new_callable=AsyncMock, return_value=None),  # pyright: ignore[reportPrivateUsage]
+        patch.object(svc, "_get_catalog_estimate", return_value=None),  # pyright: ignore[reportPrivateUsage]
+    ):
+        result = await svc._get_cached_vram_estimate("default", "test-model", is_loaded=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert result is None
+    assert ("default", "test-model") not in svc._vram_cache  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.asyncio
@@ -1658,6 +1784,45 @@ async def test_refresh_catalog_writes_registry_and_reloads_const(svc: LLamacppSe
             {"name": "new-model", "url": "https://old", "size": "2GB", "jinja": True, "supports_vision": None, "has_mmproj": None}
         ]
         assert set(svc.models["default"].keys()) == set(_const.models.keys())
+    finally:
+        _const.models = original_models
+
+
+@pytest.mark.asyncio
+async def test_refresh_catalog_carries_facts_over_reads_no_header_and_leaves_a_new_entry_without_facts(
+    svc: LLamacppService, tmp_path: Path
+) -> None:
+    facts = {"file_bytes": 2_000_000_000, "tensor_bytes": 1_990_000_000, "token_embd_bytes": 300_000_000, "output_tied": True}
+    structure = {"arch": "llama", "context_length": 8192, "block_count": 16, "embedding_length": 2048, "head_count": 32}
+    url = "https://huggingface.co/org/model/resolve/main/model-Q8_0.gguf"
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static" / "llamacpp-min.json").write_text(
+        json.dumps(
+            {"llms": [{"name": "org/model-q8-0", "url": url, "size": "2.0GB", "facts": facts}], "structures": {"org/model": structure}}
+        ),
+        encoding="utf-8",
+    )
+    fetched = [
+        LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="2.0GB"),
+        LlamacppRegistryEntry(name="org/model-q4-0", url=url.replace("Q8_0", "Q4_0"), size="1.1GB"),
+    ]
+
+    original_models = dict(_const.models)
+    try:
+        with (
+            patch("server.services.llamacpp_service.model_catalog_refresh.catalog_refresh_supported", True),
+            patch("server.services.llamacpp_service.get_main_dir", return_value=tmp_path),
+            patch("server.services.llamacpp_service.fetch_llamacpp_entries", new=AsyncMock(return_value=fetched)),
+            patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock()) as read_header,
+        ):
+            promise = await svc.refresh_catalog()
+            await promise.wait()
+
+        read_header.assert_not_awaited()
+        written = json.loads((tmp_path / "static" / "llamacpp-min.json").read_text(encoding="utf-8"))
+        assert written["llms"][0]["facts"] == facts
+        assert "facts" not in written["llms"][1]
+        assert written["structures"] == {"org/model": structure}
     finally:
         _const.models = original_models
 
