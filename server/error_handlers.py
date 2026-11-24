@@ -53,7 +53,7 @@ async def handle_http_exception(_request: Request, exc: Exception) -> JSONRespon
     assert isinstance(exc, HTTPException)
     message, param = _message_and_param_from_detail(exc.detail)
     if isinstance(exc, OpenAIHTTPException):
-        body = build_error_body(message, exc.error_type, param, exc.code)
+        body = build_error_body(message, exc.error_type, exc.param or param, exc.code)
     else:
         body = build_error_body(message, _error_type_for_status(exc.status_code), param)
     return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)

@@ -17,8 +17,6 @@ const NEEDS_SUBNET =
 const ISOLATED_TEXT_BY_SERVICE: Record<string, string> = {
   custom: `The container is isolated from the internet. DeepFellow Infra downloads nothing for custom images, so an image that fetches data itself stops working. ${NEEDS_SUBNET}`,
   mcp: `The container is isolated from the internet. MCP servers that need it (e.g. web search) stop working. ${NEEDS_SUBNET}`,
-  finetune:
-    "Finetune downloads base models itself, so turning this off is rejected.",
 };
 
 const ISOLATED_TEXT_DEFAULT = `The container is isolated from the internet. DeepFellow Infra downloads its models where the service supports it. ${NEEDS_SUBNET}`;
@@ -37,12 +35,6 @@ export function getInternetAccessNotice(
   }
   const serviceType = (serviceId ?? "").split("|")[0];
   if (value === true) {
-    if (serviceType === "finetune") {
-      return {
-        tone: "info",
-        text: "The container can reach the internet. Finetune downloads base models itself, so it cannot be isolated.",
-      };
-    }
     return {
       tone: "info",
       text: `The container can reach the internet. Turn this off to isolate it. ${NEEDS_SUBNET}`,

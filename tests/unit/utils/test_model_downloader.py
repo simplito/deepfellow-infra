@@ -5,7 +5,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -53,6 +53,9 @@ def make_mock_config(tmp_path: Path) -> MagicMock:
 
 def make_client_session_mock(response_mock: AsyncMock) -> MagicMock:
     """Build a ClientSession mock that returns response_mock from async-with session.get(...)."""
+    # An AsyncMock's auto-made `headers.get(...)` would be an unawaited coroutine
+    if not isinstance(response_mock.headers, Mapping):
+        response_mock.headers = {}
     mock_session = MagicMock()
     mock_session.get.return_value.__aenter__ = AsyncMock(return_value=response_mock)
     mock_session.get.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -750,6 +753,314 @@ async def test_hf_blobs_downloader_download_creates_blobs_refs_snapshots_dirs_an
     assert (model_dir / "refs" / "main").read_text() == "commit1"
 
 
+async def _downloaded_paths(tmp_path: Path, paths: list[str], **download_kwargs: Any) -> list[str]:
+    dl = _make_hf_blobs_dl(tmp_path)
+    files = [{"oid": f"oid{i}", "size": 1, "path": path} for i, path in enumerate(paths)]
+    ensure = MagicMock()
+
+    async def mock_ensure(url: str, *args: Any, **kwargs: Any):
+        ensure(url)
+        yield DownloadedPacket(1)
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=AsyncMock(return_value="commit1")),
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_files", new=AsyncMock(return_value=files)),
+        patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
+    ):
+        [p async for p in dl.download("user/repo", tmp_path / "model", **download_kwargs)]
+
+    return [c.args[0].removeprefix("https://huggingface.co/user/repo/resolve/main/") for c in ensure.call_args_list]
+
+
+SHARDED_REPO = [
+    "config.json",
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+    "model.safetensors.index.json",
+    "original/consolidated.00.pth",
+    "pytorch_model-00001-of-00002.bin",
+    "pytorch_model-00002-of-00002.bin",
+    "pytorch_model.bin.index.json",
+    "tf_model.h5",
+    "tokenizer.json",
+]
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_skips_other_formats_of_sharded_weights(tmp_path: Path) -> None:
+    paths = await _downloaded_paths(tmp_path, SHARDED_REPO, safetensors_only=True)
+
+    assert paths == [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_skips_variant_copies_and_other_weight_formats(tmp_path: Path) -> None:
+    repo = [
+        "checkpoint-100/model.safetensors",
+        "config.json",
+        "gptq/model.safetensors",
+        "model.onnx_data",
+        "model.safetensors",
+        "rust_model.ot",
+        "tf_model.tflite",
+        "tokenizer.json",
+        "weights.ckpt",
+        "weights.npz",
+    ]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == ["config.json", "model.safetensors", "tokenizer.json"]
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_skips_mistral_consolidated_copy(tmp_path: Path) -> None:
+    repo = [
+        "config.json",
+        "consolidated.safetensors",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "params.json",
+        "tokenizer.json",
+    ]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "params.json",
+        "tokenizer.json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_keeps_consolidated_weights_without_transformers_ones(
+    tmp_path: Path,
+) -> None:
+    repo = ["consolidated.safetensors", "params.json", "tokenizer.json"]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == repo
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_keeps_bin_weights_next_to_safetensors_in_a_subdirectory(
+    tmp_path: Path,
+) -> None:
+    """Only top-level weights decide: an adapter's safetensors must not drop the model's only (`.bin`) weights."""
+    repo = ["adapter/adapter_model.safetensors", "config.json", "pytorch_model.bin", "tokenizer.json"]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == repo
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_keeps_bin_weights_without_safetensors(tmp_path: Path) -> None:
+    repo = ["config.json", "pytorch_model.bin", "tokenizer.json"]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == repo
+
+
+SHARDED_BIN_REPO = [
+    "config.json",
+    "flax_model-00001-of-00002.msgpack",
+    "flax_model-00002-of-00002.msgpack",
+    "flax_model.msgpack.index.json",
+    "model.onnx",
+    "onnx/model.onnx",
+    "pytorch_model-00001-of-00002.bin",
+    "pytorch_model-00002-of-00002.bin",
+    "pytorch_model.bin.index.json",
+    "tf_model.h5",
+    "tokenizer.json",
+]
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_skips_other_formats_of_bin_weights(tmp_path: Path) -> None:
+    """A repo without safetensors (e.g. `facebook/opt-6.7b`) keeps only the `.bin` weights the container loads."""
+    paths = await _downloaded_paths(tmp_path, SHARDED_BIN_REPO, safetensors_only=True)
+
+    assert paths == [
+        "config.json",
+        "onnx/model.onnx",
+        "pytorch_model-00001-of-00002.bin",
+        "pytorch_model-00002-of-00002.bin",
+        "pytorch_model.bin.index.json",
+        "tokenizer.json",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repo",
+    [
+        ["config.json", "flax_model.msgpack", "tf_model.h5", "tokenizer.json"],
+        ["config.json", "original/pytorch_model.bin", "tf_model.h5", "tokenizer.json"],
+        ["adapter_config.json", "adapter_model.bin", "tf_model.h5"],
+    ],
+    ids=["no-bin-weights", "bin-weights-only-in-a-subdirectory", "adapter-bin"],
+)
+async def test_hf_blobs_downloader_download_safetensors_only_keeps_other_formats_without_top_level_bin_weights(
+    tmp_path: Path, repo: list[str]
+) -> None:
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == repo
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_filter_out_other_modelfiles_keeps_other_formats_of_bin_weights(tmp_path: Path) -> None:
+    assert await _downloaded_paths(tmp_path, SHARDED_BIN_REPO, filter_out_other_modelfiles=True) == SHARDED_BIN_REPO
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_filter_out_other_modelfiles_keeps_sharded_weights(tmp_path: Path) -> None:
+    assert await _downloaded_paths(tmp_path, SHARDED_REPO, filter_out_other_modelfiles=True) == SHARDED_REPO
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_refuses_a_listed_file_outside_the_model_directory(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="outside the model directory"):
+        await _downloaded_paths(tmp_path, ["../../escape.json"])
+
+    assert not (tmp_path / "model" / "escape.json").exists()
+    assert not (tmp_path / "model" / "refs" / "main").exists()
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_links_files_in_subdirectories_to_their_blobs(tmp_path: Path) -> None:
+    await _downloaded_paths(tmp_path, ["config.json", "original/params.json"])
+    snapshot = tmp_path / "model" / "snapshots" / "commit1"
+
+    assert (snapshot / "config.json").readlink() == Path("../../blobs/oid0")
+    assert (snapshot / "original" / "params.json").readlink() == Path("../../../blobs/oid1")
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_get_commit_id_and_files_send_the_given_headers() -> None:
+    commit_response = AsyncMock()
+    commit_response.json = AsyncMock(return_value={"sha": "abc123"})
+    files_response = AsyncMock()
+    files_response.json = AsyncMock(return_value=[])
+    headers = {"Authorization": "Bearer hf-key"}
+
+    with patch("server.utils.model_downloader.ClientSession", make_client_session_mock(commit_response)) as commit_session:
+        await HuggingFaceRepoWithBlobsDownloader._get_commit_id("user/repo", headers)  # pyright: ignore[reportPrivateUsage]
+    with patch("server.utils.model_downloader.ClientSession", make_client_session_mock(files_response)) as files_session:
+        await HuggingFaceRepoWithBlobsDownloader._get_files("user/repo", headers)  # pyright: ignore[reportPrivateUsage]
+
+    assert commit_session.return_value.__aenter__.return_value.get.call_args.kwargs["headers"] == headers
+    assert files_session.return_value.__aenter__.return_value.get.call_args.kwargs["headers"] == headers
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_lists_the_repo_with_the_hugging_face_token(tmp_path: Path) -> None:
+    dl = _make_hf_blobs_dl(tmp_path)
+    get_commit_id = AsyncMock(return_value="commit1")
+    get_files = AsyncMock(return_value=[])
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=get_commit_id),
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_files", new=get_files),
+    ):
+        [p async for p in dl.download("user/repo", tmp_path / "model")]
+
+    assert get_commit_id.call_args.args == ("user/repo", {"Authorization": "Bearer hf-key"})
+    assert get_files.call_args.args == ("user/repo", {"Authorization": "Bearer hf-key"})
+    assert get_files.call_args.kwargs == {"recursive": False}
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_lists_subdirectories_only_with_safetensors_only(tmp_path: Path) -> None:
+    dl = _make_hf_blobs_dl(tmp_path)
+    get_files = AsyncMock(return_value=[])
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=AsyncMock(return_value="commit1")),
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_files", new=get_files),
+    ):
+        [p async for p in dl.download("user/repo", tmp_path / "model", safetensors_only=True)]
+
+    assert get_files.call_args.kwargs == {"recursive": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("recursive", "url_suffix"), [(False, "tree/main"), (True, "tree/main?recursive=true")])
+async def test_hf_blobs_downloader_get_files_asks_for_a_recursive_listing(recursive: bool, url_suffix: str) -> None:
+    files_response = AsyncMock()
+    files_response.json = AsyncMock(return_value=[])
+
+    with patch("server.utils.model_downloader.ClientSession", make_client_session_mock(files_response)) as session:
+        await HuggingFaceRepoWithBlobsDownloader._get_files("user/repo", recursive=recursive)  # pyright: ignore[reportPrivateUsage]
+
+    assert session.return_value.__aenter__.return_value.get.call_args.args[0].endswith(f"/api/models/user/repo/{url_suffix}")
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_safetensors_only_keeps_bin_weights_next_to_a_stray_top_level_adapter(tmp_path: Path) -> None:
+    repo = ["adapter_model.safetensors", "config.json", "pytorch_model.bin", "tokenizer.json"]
+
+    assert await _downloaded_paths(tmp_path, repo, safetensors_only=True) == repo
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_get_files_refuses_a_next_link_off_the_hub() -> None:
+    response = AsyncMock()
+    response.ok = True
+    response.headers = {"Link": '<https://evil.example/steal>; rel="next"'}
+    response.json = AsyncMock(return_value=[])
+    session = MagicMock()
+    session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+    session.get.return_value.__aexit__ = AsyncMock(return_value=False)
+    session_context = AsyncMock()
+    session_context.__aenter__.return_value = session
+
+    with (
+        patch("server.utils.model_downloader.ClientSession", return_value=session_context),
+        pytest.raises(ValueError, match="outside the Hub"),
+    ):
+        await HuggingFaceRepoWithBlobsDownloader._get_files("user/repo", {"Authorization": "Bearer t"}, recursive=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert session.get.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_get_files_follows_the_next_page_link() -> None:
+    page1 = [{"type": "file", "oid": "o1", "size": 1, "path": "a"}]
+    page2 = [{"type": "file", "oid": "o2", "size": 2, "path": "b"}]
+    next_url = "https://huggingface.co/api/models/user/repo/tree/main?recursive=true&cursor=abc"
+    pages = {
+        "https://huggingface.co/api/models/user/repo/tree/main?recursive=true": (page1, {"Link": f'<{next_url}>; rel="next"'}),
+        next_url: (page2, {}),
+    }
+    requested: list[str] = []
+
+    def get(url: str, headers: Any = None) -> Any:
+        requested.append(url)
+        data, response_headers = pages[url]
+        response = AsyncMock()
+        response.ok = True
+        response.headers = response_headers
+        response.json = AsyncMock(return_value=data)
+        context = AsyncMock()
+        context.__aenter__.return_value = response
+        return context
+
+    session = MagicMock()
+    session.get = get
+    session_context = AsyncMock()
+    session_context.__aenter__.return_value = session
+
+    with patch("server.utils.model_downloader.ClientSession", return_value=session_context):
+        files = await HuggingFaceRepoWithBlobsDownloader._get_files("user/repo", recursive=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert [f["path"] for f in files] == ["a", "b"]
+    assert requested == list(pages)
+
+
 @pytest.mark.asyncio
 async def test_hf_blobs_downloader_download_creates_symlink_in_snapshot_dir(tmp_path: Path) -> None:
     dl = _make_hf_blobs_dl(tmp_path)
@@ -866,9 +1177,12 @@ async def test_hf_blobs_downloader_download_raises_http_exception_on_client_erro
         async for _ in dl.download("https://huggingface.co/user/repo", model_dir):
             pass
 
+    assert not (model_dir / "refs" / "main").exists()
+
 
 @pytest.mark.asyncio
-async def test_hf_blobs_downloader_download_does_not_overwrite_existing_ref_file(tmp_path: Path) -> None:
+async def test_hf_blobs_downloader_download_points_an_existing_ref_at_the_downloaded_commit(tmp_path: Path) -> None:
+    """A stale ref (e.g. an older commit the container downloaded partially) would make offline readers open that snapshot."""
     dl = _make_hf_blobs_dl(tmp_path)
     model_dir = tmp_path / "model"
     files = [{"oid": "abc123", "size": 100, "path": "model.gguf"}]
@@ -887,7 +1201,7 @@ async def test_hf_blobs_downloader_download_does_not_overwrite_existing_ref_file
     ):
         [p async for p in dl.download("https://huggingface.co/user/repo", model_dir)]
 
-    assert ref_file.read_text() == "old-commit"
+    assert ref_file.read_text() == "new-commit"
 
 
 def test_civitai_downloader_init_sets_token_and_modifiers() -> None:
@@ -1353,3 +1667,70 @@ async def test_track_download_progress_lets_cancellation_through() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+def _error_response(status: int, body: str) -> AsyncMock:
+    response = AsyncMock()
+    response.ok = False
+    response.status = status
+    response.text = AsyncMock(return_value=body)
+    return response
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_get_commit_id_raises_the_hub_error_message_on_error_status() -> None:
+    response = _error_response(404, '{"error": "Repository not found"}')
+
+    with (
+        patch("server.utils.model_downloader.ClientSession", make_client_session_mock(response)),
+        pytest.raises(HttpClientError) as exc,
+    ):
+        await HuggingFaceRepoWithBlobsDownloader._get_commit_id("user/typo")  # pyright: ignore[reportPrivateUsage]
+
+    assert exc.value.status_code == 404
+    assert exc.value.body == "Repository not found"
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_get_files_keeps_a_body_that_is_not_a_hub_error() -> None:
+    response = _error_response(500, "<html>oops</html>")
+
+    with (
+        patch("server.utils.model_downloader.ClientSession", make_client_session_mock(response)),
+        pytest.raises(HttpClientError) as exc,
+    ):
+        await HuggingFaceRepoWithBlobsDownloader._get_files("user/repo")  # pyright: ignore[reportPrivateUsage]
+
+    assert exc.value.body == "<html>oops</html>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("hub_status", "status"), [(404, 404), (401, 400), (403, 400), (500, 502), (429, 502)])
+async def test_hf_blobs_downloader_download_names_the_repo_it_cannot_list(tmp_path: Path, hub_status: int, status: int) -> None:
+    dl = _make_hf_blobs_dl(tmp_path)
+    error = HttpClientError("HuggingFace API answered", hub_status, MagicMock(), "Repository not found")
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=AsyncMock(side_effect=error)),
+        pytest.raises(HTTPException) as exc,
+    ):
+        [p async for p in dl.download("user/typo", tmp_path / "model")]
+
+    assert exc.value.status_code == status
+    assert "user/typo" in exc.value.detail
+    assert "Repository not found" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_puts_only_the_message_of_a_json_error_in_the_listing_error(tmp_path: Path) -> None:
+    dl = _make_hf_blobs_dl(tmp_path)
+    error = HttpClientError("HuggingFace API answered", 404, MagicMock(), json.dumps({"message": "Repository not found"}))
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=AsyncMock(side_effect=error)),
+        pytest.raises(HTTPException) as exc,
+    ):
+        [p async for p in dl.download("user/typo", tmp_path / "model")]
+
+    assert "Repository not found" in exc.value.detail
+    assert "{" not in exc.value.detail

@@ -4,6 +4,7 @@
 """Model downloaders."""
 
 import json
+import os
 import re
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -35,7 +36,29 @@ from server.utils.logger import logger
 
 _PROGRESS_LOG_STEP = 0.1  # log every ~10% of progress so the console isn't flooded with updates
 # One file of a repository: https://huggingface.co/<owner>/<repo>/resolve/<revision>/<path>
+_HUB_NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+_HUB_URL_PREFIX = "https://huggingface.co/"
 _HF_FILE_URL = re.compile(r"^https://huggingface\.co/[^/]+/[^/]+/resolve/")
+# Weight formats a repo with safetensors weights duplicates them in (PyTorch, original checkpoints, Flax, TF, GGUF, ONNX)
+_NON_SAFETENSORS_WEIGHT_SUFFIXES = (
+    ".bin",
+    ".pt",
+    ".pth",
+    ".msgpack",
+    ".h5",
+    ".gguf",
+    ".onnx",
+    ".onnx_data",
+    ".ot",
+    ".tflite",
+    ".ckpt",
+    ".npz",
+)
+# Weight formats the PyTorch-only Finetune container never loads (TF, Flax, ONNX, GGUF, TFLite, Rust), skipped next to
+# `pytorch_model*.bin` weights; other `.bin`/`.pt` files may be the model's own (or its tokenizer's) data, so they stay
+_NON_PYTORCH_WEIGHT_SUFFIXES = (".h5", ".msgpack", ".onnx", ".onnx_data", ".gguf", ".tflite", ".ot")
+# The checkpoints transformers loads; next to them, Mistral repos ship a copy in their own format (`consolidated.safetensors`)
+_TRANSFORMERS_SAFETENSORS_WEIGHTS = ("model.safetensors", "model.safetensors.index.json")
 
 
 class BDownloader:
@@ -126,6 +149,57 @@ class MyFileInfo(TypedDict):
     path: str
 
 
+_SHARDED_SAFETENSORS = re.compile(r"^model-\d+-of-\d+\.safetensors$")
+_TRANSFORMERS_BIN_WEIGHTS = re.compile(r"^pytorch_model(-\d+-of-\d+)?\.bin(\.index\.json)?$")
+
+
+def _has_transformers_safetensors_weights(files: list[MyFileInfo]) -> bool:
+    """Whether the repo's top level has the safetensors weights transformers loads (not just any, e.g. an adapter's)."""
+    return any(x["path"] in _TRANSFORMERS_SAFETENSORS_WEIGHTS or _SHARDED_SAFETENSORS.match(x["path"]) for x in files)
+
+
+def _has_transformers_bin_weights(files: list[MyFileInfo]) -> bool:
+    """Whether the repo's top level has the PyTorch `.bin` weights transformers loads, single-file or sharded."""
+    return any(_TRANSFORMERS_BIN_WEIGHTS.match(x["path"]) for x in files)
+
+
+def _skip_non_pytorch_weights(files: list[MyFileInfo]) -> list[MyFileInfo]:
+    """Drop the top-level weights (and their shard indexes) a repo with `.bin` weights duplicates them in for other frameworks.
+
+    Subdirectories are left alone: without safetensors weights nothing tells their files apart from the model's own.
+    """
+
+    def keep(path: str) -> bool:
+        if "/" in path:
+            return True
+        return not path.removesuffix(".index.json").endswith(_NON_PYTORCH_WEIGHT_SUFFIXES)
+
+    return [x for x in files if keep(x["path"])]
+
+
+def _keep_safetensors_weights(files: list[MyFileInfo]) -> list[MyFileInfo]:
+    """Drop the weights (and their shard indexes) a repo with safetensors weights duplicates them in.
+
+    Sharded repos ship every format sharded too (`pytorch_model-00001-of-00002.bin`, ...), so the weights are told
+    apart by extension, not by name; transformers loads the safetensors ones. Safetensors in a subdirectory
+    (`checkpoint-*/`, `mlx/`, `gptq/`, ...) are other copies of the model, so they are skipped too.
+    """
+    paths = {x["path"] for x in files}
+    skip_consolidated = any(name in paths for name in _TRANSFORMERS_SAFETENSORS_WEIGHTS)
+
+    def keep(path: str) -> bool:
+        name = path.rsplit("/", 1)[-1]
+        if path.endswith(_NON_SAFETENSORS_WEIGHT_SUFFIXES):
+            return False
+        if "/" in path and name.endswith(".safetensors"):
+            return False
+        if name.endswith(".index.json") and not name.endswith(".safetensors.index.json"):
+            return False
+        return not (skip_consolidated and name.startswith("consolidated") and name.endswith(".safetensors"))
+
+    return [x for x in files if keep(x["path"])]
+
+
 class HuggingFaceRepoWithBlobsDownloader(BDownloader):
     header: dict[str, str]
 
@@ -158,39 +232,95 @@ class HuggingFaceRepoWithBlobsDownloader(BDownloader):
         """Check is url handled by this downloader."""
         return False
 
-    @staticmethod
-    async def _get_commit_id(model_id: str) -> str:
-        """Get current commit id."""
-        url = f"https://huggingface.co/api/models/{model_id}"
-        async with ClientSession() as session, session.get(url) as response:
-            data: HGRepoInfo = await response.json()
-            return data["sha"]
+    def _raise_repo_listing_error(self, e: HttpClientError, model_id: str) -> Never:
+        """Raise a client error naming the repo for a model id the Hub doesn't show (mistyped, private or gated), 502 otherwise."""
+        error = self.create_error_msg(e.body, f"https://huggingface.co/{model_id}")
+        # The Hub's error may be a JSON object; only its message reads well inside the sentence
+        message = error.get("message", e.body) if isinstance(error, dict) else error
+        if e.status_code in (401, 403, 404):
+            hint = "Check the model id; a private or gated model also needs a HuggingFace token with access to it."
+            raise HTTPException(
+                404 if e.status_code == 404 else 400, f"Can't access {model_id} on HuggingFace (HTTP {e.status_code}): {message} {hint}"
+            ) from e
+        raise HTTPException(502, f"Can't list {model_id} on HuggingFace (HTTP {e.status_code}): {message}") from e
 
     @staticmethod
-    async def _get_files(model_id: str) -> list[MyFileInfo]:
-        """Get filenames for repository."""
+    async def _get_hub_api(url: str, headers: dict[str, str] | None) -> Any:  # noqa: ANN401
+        """GET a HuggingFace Hub API `url`, raising `HttpClientError` (with the Hub's own error message as body) on an error status."""
+        data, _ = await HuggingFaceRepoWithBlobsDownloader._get_hub_page(url, headers)
+        return data
+
+    @staticmethod
+    async def _get_hub_page(url: str, headers: dict[str, str] | None) -> tuple[Any, str | None]:
+        """Like `_get_hub_api`, also returning the URL of the next page the Hub's `Link` header points at, if any."""
+        async with ClientSession() as session, session.get(url, headers=headers) as response:
+            if not response.ok:
+                body = await response.text()
+                try:
+                    error = json.loads(body).get("error")
+                except (ValueError, AttributeError):
+                    error = None
+                msg = f"HuggingFace API answered {response.status}"
+                raise HttpClientError(msg, response.status, response.headers, error or body)
+            link = response.headers.get("Link")
+            match = _HUB_NEXT_LINK.search(link) if link else None
+            next_url = match.group(1) if match else None
+            # The token rides along on the next page's request, so it must stay on the Hub; stopping there instead
+            # would silently leave the model without the files of the remaining pages
+            if next_url and not next_url.startswith(_HUB_URL_PREFIX):
+                msg = f"HuggingFace pointed the next page of {url} outside the Hub"
+                raise ValueError(msg)
+            return await response.json(), next_url
+
+    @staticmethod
+    async def _get_commit_id(model_id: str, headers: dict[str, str] | None = None) -> str:
+        """Get current commit id. `headers` carries the HuggingFace token, which a private repo needs to be visible at all."""
+        data: HGRepoInfo = await HuggingFaceRepoWithBlobsDownloader._get_hub_api(f"https://huggingface.co/api/models/{model_id}", headers)
+        return data["sha"]
+
+    @staticmethod
+    async def _get_files(model_id: str, headers: dict[str, str] | None = None, *, recursive: bool = False) -> list[MyFileInfo]:
+        """Get filenames for repository. `headers` carries the HuggingFace token, as for `_get_commit_id`.
+
+        Without `recursive` the Hub lists only the repo's top level, so files in subdirectories are left out.
+        """
         files: list[MyFileInfo] = []
-        url = f"https://huggingface.co/api/models/{model_id}/tree/main"
-        data: list[HGFileInfo] = []
-        async with ClientSession() as session, session.get(url) as response:
-            data = await response.json()
-        for item in data:
-            if item["type"] == "file":
-                files.append(
-                    {
-                        "oid": item["lfs"]["oid"] if "lfs" in item else item["oid"],
-                        "size": item["lfs"]["size"] if "lfs" in item else item["size"],
-                        "path": item["path"],
-                    }
-                )
+        url = f"https://huggingface.co/api/models/{model_id}/tree/main{'?recursive=true' if recursive else ''}"
+        next_url: str | None = url
+        # The Hub lists a big repo page by page, and a missing page would leave the model without some of its files
+        while next_url:
+            data: list[HGFileInfo]
+            data, next_url = await HuggingFaceRepoWithBlobsDownloader._get_hub_page(next_url, headers)
+            for item in data:
+                if item["type"] == "file":
+                    files.append(
+                        {
+                            "oid": item["lfs"]["oid"] if "lfs" in item else item["oid"],
+                            "size": item["lfs"]["size"] if "lfs" in item else item["size"],
+                            "path": item["path"],
+                        }
+                    )
         return files
 
-    async def download(self, url: str, model_dir: Path, filter_out_other_modelfiles: bool = False) -> AsyncGenerator[DownloadPacket]:
-        """Download model."""
+    async def download(
+        self, url: str, model_dir: Path, filter_out_other_modelfiles: bool = False, *, safetensors_only: bool = False
+    ) -> AsyncGenerator[DownloadPacket]:
+        """Download model.
+
+        `safetensors_only` skips every other weight format (`.bin`, `.pth`, `.gguf`, ...), its shard indexes and
+        Mistral's `consolidated*.safetensors` copy when the repo has safetensors weights, sharded or not, and only
+        the top-level TF/Flax/ONNX/GGUF copies when it has `pytorch_model*.bin` weights instead;
+        `filter_out_other_modelfiles` only skips `pytorch_model.bin` and `flax_model.msgpack` next to a single `model.safetensors`.
+        """
         url_parsed = urlparse(url)
         model_id = urlunparse(url_parsed._replace(query=""))
-        commit_id = await self._get_commit_id(model_id)
-        files = await self._get_files(model_id)
+        try:
+            commit_id = await self._get_commit_id(model_id, self.headers)
+            # Finetune's offline container can't fetch a file later, so it gets the subdirectories too (e.g.
+            # `additional_chat_templates/`); the other services keep the top level, skipping e.g. `onnx/` variants
+            files = await self._get_files(model_id, self.headers, recursive=safetensors_only)
+        except HttpClientError as e:
+            self._raise_repo_listing_error(e, model_id)
         blobs_dir = model_dir / "blobs"
         blobs_dir.mkdir(parents=True, exist_ok=True)
         refs_dir = model_dir / "refs"
@@ -198,11 +328,13 @@ class HuggingFaceRepoWithBlobsDownloader(BDownloader):
         snapshot_dir = model_dir / "snapshots" / commit_id
         snapshot_dir.mkdir(parents=True, exist_ok=True)
 
-        ref_file = refs_dir / "main"
-        if not ref_file.exists():
-            ref_file.write_text(commit_id)
-
-        if filter_out_other_modelfiles and any(x for x in files if x["path"] == "model.safetensors"):
+        # Only the top-level weights decide: a `.safetensors` in a subdirectory (an adapter, a `2_Dense/` layer) next to
+        # `.bin`-only main weights would otherwise drop the only weights the model has
+        if safetensors_only and _has_transformers_safetensors_weights(files):
+            files = _keep_safetensors_weights(files)
+        elif safetensors_only and _has_transformers_bin_weights(files):
+            files = _skip_non_pytorch_weights(files)
+        elif filter_out_other_modelfiles and any(x for x in files if x["path"] == "model.safetensors"):
             files = [x for x in files if (x["path"] != "pytorch_model.bin") and (x["path"] != "flax_model.msgpack")]
 
         for file in files:
@@ -211,12 +343,20 @@ class HuggingFaceRepoWithBlobsDownloader(BDownloader):
                 async for packet in Utils.ensure_model_downloaded(whole_url, blobs_dir, self.temp_dir, file["oid"], self.headers):
                     yield packet
                 symlink_path = snapshot_dir / file["path"]
+                if not Path(os.path.normpath(symlink_path)).is_relative_to(snapshot_dir):
+                    msg = f"HuggingFace listed a file outside the model directory: {file['path']}"
+                    raise ValueError(msg)
                 if symlink_path.exists():
                     continue
-                symlink_path.symlink_to(f"../../blobs/{file['oid']}", target_is_directory=False)
+                # A file in a subdirectory (e.g. `original/params.json`) needs its directory and one more `..`
+                symlink_path.parent.mkdir(parents=True, exist_ok=True)
+                symlink_path.symlink_to(os.path.relpath(blobs_dir / file["oid"], symlink_path.parent), target_is_directory=False)
             except HttpClientError as e:
                 self._raise_http_error(e, f"https://huggingface.co/{model_id}")
 
+        # Only once every file is in place, and always: a stale ref (an older, partially downloaded commit) would
+        # make offline readers resolve the model to that incomplete snapshot
+        (refs_dir / "main").write_text(commit_id)
         yield SuccessDownloadPacket(model_dir)
 
 

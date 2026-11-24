@@ -9,9 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - Stable Diffusion 1.5 in the Stable Diffusion catalog.
+- Rerank and speaches can download models from private Hugging Face repositories.
 
 ### Changed
 
+- **Breaking:** Finetune base models must be added as custom models and installed before starting a job.
+- The Finetune container no longer downloads from Hugging Face and gets no Hugging Face token.
+- Finetune base models with safetensors weights are downloaded without their copies in other formats.
+- On upgrade, the Finetune container is recreated on first start and fully downloaded base models are kept; incomplete ones are skipped and logged, so add and install them again.
+- Purging a Finetune base model that is still in use keeps its files and shows a warning.
 - `open-websearch` MCP image bumped to `v2.2.0`, which also runs on arm64. Installs without a chosen image version move to it when Infra restarts.
 - `open-websearch` MCP searches only DuckDuckGo by default, because Bing mostly returned no results. Existing installs switch when Infra restarts. To use other engines, set `DEFAULT_SEARCH_ENGINE` and `ALLOWED_SEARCH_ENGINES` in the install envs.
 - **Breaking:** the Ollama `mode` option is removed: Infra downloads Ollama models exactly when `container_internet_access` is off. An instance saved with `mode: offline` keeps Infra downloading and gets `container_internet_access` off on upgrade (or, with a warning, keeps container internet access if `DF_DOCKER_SUBNET` is not set, while Infra still downloads the models). A `mode: online` sent to the API keeps internet access on. With `DF_DOCKER_SUBNET` set, a leftover `mode` is dropped and `container_internet_access` alone decides.
@@ -23,11 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- A wrong, private or gated model id in rerank and speaches returns an error naming the model instead of `500`.
 - Install option `container_internet_access` cuts service and model containers off from the internet.
 - `container_internet_access` false needs `DF_DOCKER_SUBNET`.
 - Ollama without container internet access downloads models through Infra (it replaces the `mode` option).
 - `container_internet_access` applies to new installs only; existing ones keep internet access.
-- Finetune keeps `container_internet_access` on by default and rejects `false`: its container downloads base models itself, so jobs fail without internet.
+- Finetune turns container_internet_access off by default, as Infra downloads its base models.
 - Containers without internet access on Docker 28+ can no longer reach the host; older Docker versions show a warning when this option is turned off (it blocks the install only if you turned it off yourself; a default install records it as a service warning), including CVE-2024-29018 (DNS leak) on Docker older than 26.0.0 / 25.0.5 / 23.0.11.
 - Stable Diffusion keeps `container_internet_access` on by default until it is verified offline.
 - Installing a model on a non-default llama.cpp instance no longer fails with `invalid container name`.
