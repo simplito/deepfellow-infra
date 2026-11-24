@@ -216,6 +216,14 @@ def test_loaded_open_websearch_model_has_docker_tags_field(svc: McpService) -> N
     assert field.depends_on is None
 
 
+def test_loaded_open_websearch_model_searches_only_duckduckgo_by_default(svc: McpService) -> None:
+    model = svc.models["default"]["open-websearch"]
+
+    assert model.options is not None
+    assert model.options.env_vars["DEFAULT_SEARCH_ENGINE"] == "duckduckgo"
+    assert model.options.env_vars["ALLOWED_SEARCH_ENGINES"] == "duckduckgo"
+
+
 def test_loaded_scrapling_model_has_no_docker_tags_field(svc: McpService) -> None:
     # scrapling's image is digest-pinned (no floating tag), so there's nothing to select.
     model = svc.models["default"]["scrapling"]
@@ -278,7 +286,7 @@ def test_get_docker_image_repo_for_model_proxy_returns_none(svc: McpService) -> 
 
 
 def test_get_default_docker_tag_for_model_open_websearch(svc: McpService) -> None:
-    assert svc.get_default_docker_tag_for_model("open-websearch", None) == "v2.1.9"
+    assert svc.get_default_docker_tag_for_model("open-websearch", None) == "v2.2.0"
 
 
 def test_get_default_docker_tag_for_model_unknown_returns_none(svc: McpService) -> None:
@@ -1236,7 +1244,7 @@ async def test_install_model_applies_selected_image_version(svc: McpService, dep
     assert info.models[model_id].docker_options.image == "hub.simplito.com/deepfellow/open-websearch:v2.1.8"  # pyright: ignore[reportOptionalMemberAccess]
     assert svc.models_downloaded[model_id].image == "hub.simplito.com/deepfellow/open-websearch:v2.1.8"
     # The model's own default image is untouched for subsequent installs.
-    assert svc.models["default"]["open-websearch"].options.image == "hub.simplito.com/deepfellow/open-websearch:v2.1.9"  # pyright: ignore[reportOptionalMemberAccess]
+    assert svc.models["default"]["open-websearch"].options.image == "hub.simplito.com/deepfellow/open-websearch:v2.2.0"  # pyright: ignore[reportOptionalMemberAccess]
 
 
 @pytest.mark.asyncio
@@ -3172,6 +3180,7 @@ async def test_install_model_promise_cancel_while_docker_starting_rolls_back_con
     svc.instances_info["default"].installed = InstalledInfo(models={}, options=InstallServiceIn(spec={}))
     model_id = "open-websearch"
     deps["docker_service"].stop_docker = AsyncMock()
+    deps["docker_service"].get_container_host.return_value = "open-websearch"
     docker_up_started = asyncio.Event()
 
     async def hang_after_docker_up_starts(*args: object, **kwargs: object) -> tuple[int, bool, bool]:
@@ -3403,8 +3412,8 @@ async def test_get_duplicate_spec_catalog_model_synthesizes_from_live_model(svc:
 
     assert spec["id"] == "open-websearch"
     assert spec["default_prefix"] == "open-websearch"
-    assert spec["size"] == "427MB"
-    assert spec["image"] == "hub.simplito.com/deepfellow/open-websearch:v2.1.9"
+    assert spec["size"] == "507MB"
+    assert spec["image"] == "hub.simplito.com/deepfellow/open-websearch:v2.2.0"
     assert spec["image_port"] == 3000
     assert spec["description"] == "Multi-engine customizable web search with no API key required."
     assert spec["repository_url"] == "https://github.com/aas-ee/open-websearch"
