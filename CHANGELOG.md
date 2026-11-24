@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `open-websearch` MCP image bumped to `v2.2.0`, which also runs on arm64. Installs without a chosen image version move to it when Infra restarts.
+- `open-websearch` MCP searches only DuckDuckGo by default, because Bing mostly returned no results. Existing installs switch when Infra restarts. To use other engines, set `DEFAULT_SEARCH_ENGINE` and `ALLOWED_SEARCH_ENGINES` in the install envs.
 - **Breaking:** the Ollama `mode` option is removed: Infra downloads Ollama models exactly when `container_internet_access` is off. An instance saved with `mode: offline` keeps Infra downloading and gets `container_internet_access` off on upgrade (or, with a warning, keeps container internet access if `DF_DOCKER_SUBNET` is not set, while Infra still downloads the models). A `mode: online` sent to the API keeps internet access on. With `DF_DOCKER_SUBNET` set, a leftover `mode` is dropped and `container_internet_access` alone decides.
 - The OpenSpec skills (`openspec-*`) are regenerated with `openspec update` from OpenSpec 2.1.0 instead of 1.15.0. They live in `.agents/skills/`; `.claude/skills/openspec-*` are links to them. The `/opsx:*` commands are gone — use the matching skill (`/opsx:propose` becomes `/openspec-propose`). `openspec/config.yaml` records `skillsScope: project`, so `openspec update` keeps the skills in the repo without asking.
 - Speed up tests

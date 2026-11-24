@@ -2259,13 +2259,15 @@ _const = McpConst(
             model_spec=mcp_service.get_default_model_spec("open-websearch"),
             model_type="mcp",
             default_prefix="open-websearch",
-            size="427MB",
+            size="507MB",
             options=DockerOptions(
                 image_port=3000,
                 name="open-websearch",
                 container_name=mcp_service.docker_service.get_docker_container_name("open-websearch"),
-                image="hub.simplito.com/deepfellow/open-websearch:v2.1.9",
-                env_vars={},
+                image="hub.simplito.com/deepfellow/open-websearch:v2.2.0",
+                # The image has no Playwright, so its upstream default Bing runs in plain HTTP mode and mostly
+                # returns no results (or unrelated ones). Allowing only DuckDuckGo also keeps agents from picking Bing.
+                env_vars={"DEFAULT_SEARCH_ENGINE": "duckduckgo", "ALLOWED_SEARCH_ENGINES": "duckduckgo"},
                 subnet=subnet,
             ),
             description="Multi-engine customizable web search with no API key required.",
