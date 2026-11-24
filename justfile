@@ -201,6 +201,7 @@ get-vllm-models *FLAGS:
     uv run python -m scripts.get_huggingface_models --type embedding --top-by-downloads 10 --top-by-trending 10 --output static/vllm-min.json {{FLAGS}}
     uv run python -m scripts.get_huggingface_models --type stt --top-by-downloads 50 --top-by-trending 10 --output static/vllm-min.json {{FLAGS}}
 
+# Refresh static/llamacpp-min.json, with the model facts of the memory estimate read from the GGUF headers (a long run the first time, then only for new files; --skip-facts to skip them, --retry-missing to read again the files that had none)
 get-llamacpp-models *FLAGS:
     uv run python -m scripts.get_llamacpp_models --top-by-downloads 200 --top-by-likes 100 --top-by-trending 50 --output static/llamacpp-min.json {{FLAGS}}
 

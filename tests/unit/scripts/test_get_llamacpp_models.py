@@ -5,14 +5,24 @@
 
 import asyncio
 import json
+import re
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import pytest
+import pytest_asyncio
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from scripts.get_llamacpp_models import (
+    HEADER_READ_SIZES,
+    MAX_CONSECUTIVE_HEADER_FAILURES,
+    HeaderFetchError,
+    HeadersStoppedError,
+    attach_facts,
     build_entries,
     collect_gguf_models,
     fetch_llamacpp_entries,
@@ -28,9 +38,14 @@ from scripts.get_llamacpp_models import (
     is_mmproj_file,
     is_split_gguf_file,
     main,
+    preserve_facts,
     quant_suffix,
+    read_gguf_facts,
+    size_label,
 )
 from scripts.utils.hf_common import DEFAULT_MODEL_DETAIL_CACHE_DIR
+from server.models.registries import GgufFileFacts, GgufStructure, LlamacppRegistry, LlamacppRegistryEntry
+from tests.unit.utils.gguf_builder import build_gguf_header
 
 
 @pytest.mark.parametrize(
@@ -750,3 +765,476 @@ async def test_main_passes_default_cache_dir_to_fetch_model_files() -> None:
         await main(1, 0, 0, raw=True)
 
     assert seen == [DEFAULT_MODEL_DETAIL_CACHE_DIR]
+
+
+# --- GGUF facts read by the catalogue build -----------------------------------------------------------------------------------------------
+
+_GGUF_METADATA: dict[str, Any] = {
+    "general.architecture": "llama",
+    "llama.context_length": 8192,
+    "llama.embedding_length": 64,
+    "llama.block_count": 1,
+    "llama.attention.head_count": 4,
+    "llama.attention.head_count_kv": 2,
+    "tokenizer.ggml.tokens": ["a", "b", "c"],
+}
+_GGUF_TENSORS = [("token_embd.weight", (64, 100), 8, 6800), ("blk.0.attn_k.weight", (64, 16), 8, 1088)]
+
+
+class _FakeHuggingFace:
+    """Serves one GGUF file under `/org/model/resolve/main/m.gguf` with Range support and counts the requests per path."""
+
+    def __init__(self) -> None:
+        self.head, self.size = build_gguf_header(_GGUF_METADATA, _GGUF_TENSORS)
+        self.blob = self.head + bytes(self.size - len(self.head))
+        self.requests: list[tuple[str, str | None]] = []
+
+    async def handle(self, request: web.Request) -> web.Response:
+        self.requests.append((request.path, request.headers.get("Range")))
+        match = re.fullmatch(r"bytes=(\d+)-(\d+)", request.headers.get("Range", ""))
+        if not match:
+            return web.Response(body=self.blob)
+        start, end = int(match.group(1)), min(int(match.group(2)), self.size - 1)
+        return web.Response(status=206, body=self.blob[start : end + 1], headers={"Content-Range": f"bytes {start}-{end}/{self.size}"})
+
+
+@pytest_asyncio.fixture
+async def fake_hf() -> AsyncIterator[tuple[_FakeHuggingFace, str]]:
+    fake = _FakeHuggingFace()
+    app = web.Application()
+    app.router.add_get("/huggingface.co/org/model/resolve/main/m.gguf", fake.handle)
+    async with TestServer(app) as server:
+        yield fake, str(server.make_url("/huggingface.co/org/model/resolve/main/m.gguf"))
+
+
+def _entry(url: str, size_bytes: int, facts: GgufFileFacts | None = None) -> LlamacppRegistryEntry:
+    return LlamacppRegistryEntry(name="org/model-q8-0", url=url, size=size_label(size_bytes), facts=facts)
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_reads_only_the_first_bytes(fake_hf: tuple[_FakeHuggingFace, str]) -> None:
+    fake, url = fake_hf
+
+    async with aiohttp.ClientSession() as session:
+        summary = await read_gguf_facts(session, url)
+
+    assert summary is not None
+    structure, facts = summary
+    assert (structure.arch, facts.file_bytes, facts.tensor_bytes) == ("llama", fake.size, 6800 + 1088)
+    assert len(fake.requests) == 1
+    assert fake.requests[0][1] == f"bytes=0-{HEADER_READ_SIZES[0] - 1}"
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_is_none_for_a_file_that_is_not_gguf(fake_hf: tuple[_FakeHuggingFace, str]) -> None:
+    fake, url = fake_hf
+    fake.blob = b"x" * 4096
+
+    async with aiohttp.ClientSession() as session:
+        assert await read_gguf_facts(session, url) is None
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_reads_a_new_entry_once_and_an_unchanged_one_not_at_all(fake_hf: tuple[_FakeHuggingFace, str]) -> None:
+    fake, url = fake_hf
+    async with aiohttp.ClientSession() as session:
+        first = [_entry(url, fake.size)]
+        structures = await attach_facts(session, first, LlamacppRegistry(), lambda _: None)
+        assert len(fake.requests) == 1
+        assert first[0].facts is not None
+        stored = LlamacppRegistry(llms=first, structures=structures)
+
+        again = [_entry(url, fake.size)]
+        kept = await attach_facts(session, again, stored, lambda _: None)
+
+    assert len(fake.requests) == 1
+    assert again[0].facts == first[0].facts
+    assert kept == structures
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_reads_an_entry_again_when_its_size_changed(fake_hf: tuple[_FakeHuggingFace, str]) -> None:
+    fake, url = fake_hf
+    async with aiohttp.ClientSession() as session:
+        first = [_entry(url, fake.size)]
+        structures = await attach_facts(session, first, LlamacppRegistry(), lambda _: None)
+        stored = LlamacppRegistry(llms=first, structures=structures)
+
+        changed = [_entry(url, 5 * 1000**3)]
+        await attach_facts(session, changed, stored, lambda _: None)
+
+    assert len(fake.requests) == 2
+    assert changed[0].facts is not None
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_leaves_an_entry_without_facts_when_the_header_cannot_be_read(fake_hf: tuple[_FakeHuggingFace, str]) -> None:
+    fake, url = fake_hf
+    fake.blob = b"x" * 4096
+    entries = [_entry(url, 4096)]
+    messages: list[str] = []
+
+    async with aiohttp.ClientSession() as session:
+        structures = await attach_facts(session, entries, LlamacppRegistry(), messages.append)
+
+    assert entries[0].facts is None
+    assert structures == {}
+    assert any("No facts for 1" in m for m in messages)
+
+
+def test_preserve_facts_copies_the_facts_of_an_unchanged_entry_only() -> None:
+    url = "https://huggingface.co/org/model/resolve/main/m.gguf"
+    facts = {"file_bytes": 2_000_000_000, "tensor_bytes": 1_990_000_000, "token_embd_bytes": 300_000_000, "output_tied": True}
+    structure = {"arch": "llama", "context_length": 8192, "block_count": 16, "embedding_length": 2048, "head_count": 32}
+    existing = {"llms": [{"name": "org/model-q8-0", "url": url, "size": "2.0GB", "facts": facts}], "structures": {"org/model": structure}}
+    unchanged = LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="2.0GB")
+    resized = LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="2.9GB")
+    new = LlamacppRegistryEntry(name="org/other-q8-0", url="https://huggingface.co/org/other/resolve/main/m.gguf", size="2.0GB")
+
+    preserve_facts([unchanged, resized, new], existing)
+
+    assert unchanged.facts is not None
+    assert unchanged.facts.file_bytes == 2_000_000_000
+    assert resized.facts is None
+    assert new.facts is None
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_raises_when_the_server_cannot_be_reached() -> None:
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HeaderFetchError, match="could not be fetched"):
+            await read_gguf_facts(session, "http://127.0.0.1:1/huggingface.co/o/m/resolve/main/m.gguf")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_read_gguf_facts_is_none_for_a_file_the_server_refuses_to_give(status: int) -> None:
+    error = aiohttp.ClientResponseError(MagicMock(), (), status=status)
+
+    with patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=error)):
+        assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_read_gguf_facts_raises_when_the_server_is_limiting_or_failing(status: int) -> None:
+    error = aiohttp.ClientResponseError(MagicMock(), (), status=status)
+
+    with (
+        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=error)),
+        pytest.raises(HeaderFetchError, match=f"HTTP {status}"),
+    ):
+        await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_raises_when_the_size_of_the_file_is_not_stated() -> None:
+    with (
+        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(return_value=(b"GGUF", None))),
+        pytest.raises(HeaderFetchError, match="does not state the size"),
+    ):
+        await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_reads_again_with_a_bigger_chunk_when_the_header_is_longer() -> None:
+    head, size = build_gguf_header(_GGUF_METADATA, _GGUF_TENSORS)
+    blob = head + bytes(size - len(head))
+    sizes = (len(head) - 20, len(blob))
+
+    async def read(_session: object, _url: str, _start: int, end: int) -> tuple[bytes, int]:
+        return blob[: end + 1], len(blob)
+
+    with (
+        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
+        patch("scripts.get_llamacpp_models.HEADER_READ_SIZES", sizes),
+    ):
+        summary = await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
+
+    assert summary is not None
+    assert read_range.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_is_none_when_the_whole_file_is_read_and_the_header_is_still_cut() -> None:
+    head, _ = build_gguf_header(_GGUF_METADATA, _GGUF_TENSORS)
+    cut = head[:-20]
+
+    with patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(return_value=(cut, len(cut)))) as read_range:
+        assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
+
+    assert read_range.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_read_gguf_facts_is_none_when_the_header_is_longer_than_the_biggest_chunk() -> None:
+    head, _ = build_gguf_header(_GGUF_METADATA, _GGUF_TENSORS)
+    sizes = (len(head) - 20, len(head) - 10)
+
+    async def read(_session: object, _url: str, _start: int, end: int) -> tuple[bytes, int]:
+        return head[: end + 1], len(head) + 1000
+
+    with (
+        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
+        patch("scripts.get_llamacpp_models.HEADER_READ_SIZES", sizes),
+    ):
+        assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
+
+    assert read_range.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_skips_an_entry_that_is_not_a_file_of_a_repository_and_flags_another_structure() -> None:
+    url = "https://huggingface.co/org/model/resolve/main/{}.gguf"
+    other = GgufStructure(arch="llama", context_length=1, block_count=1, embedding_length=1, head_count=1)
+    first = LlamacppRegistryEntry(name="a", url=url.format("a"), size="1.0GB")
+    second = LlamacppRegistryEntry(name="b", url=url.format("b"), size="1.0GB")
+    custom = LlamacppRegistryEntry(name="c", url="https://example.com/c.gguf", size="1.0GB")
+    facts = GgufFileFacts(file_bytes=1, tensor_bytes=1, token_embd_bytes=1, output_tied=True)
+    structure = GgufStructure(arch="llama", context_length=8192, block_count=1, embedding_length=64, head_count=4)
+    messages: list[str] = []
+
+    async def read(_session: object, entry_url: str) -> tuple[GgufStructure, GgufFileFacts]:
+        return (structure if entry_url.endswith("a.gguf") else other), facts
+
+    with patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock(side_effect=read)):
+        structures = await attach_facts(MagicMock(), [first, second, custom], LlamacppRegistry(), messages.append)
+
+    assert structures == {"org/model": structure}
+    assert (first.facts, second.facts, custom.facts) == (facts, None, None)
+    assert any("another structure" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_main_with_facts_writes_the_facts_and_the_structures_of_the_repositories(tmp_path: Path) -> None:
+    out = tmp_path / "llamacpp-min.json"
+    entry = LlamacppRegistryEntry(name="org/model-q8-0", url="https://huggingface.co/org/model/resolve/main/m.gguf", size="1.0GB")
+    facts = GgufFileFacts(file_bytes=1_000_000_000, tensor_bytes=999, token_embd_bytes=9, output_tied=True)
+    structure = GgufStructure(arch="llama", context_length=8192, block_count=1, embedding_length=64, head_count=4)
+
+    with (
+        patch("scripts.get_llamacpp_models.fetch_llamacpp_entries", new=AsyncMock(return_value=[entry])),
+        patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock(return_value=(structure, facts))),
+    ):
+        await main(1, 0, 0, raw=True, output=str(out), read_facts=True)
+
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["llms"][0]["facts"] == {"file_bytes": 1_000_000_000, "tensor_bytes": 999, "token_embd_bytes": 9, "output_tied": True}
+    assert written["structures"] == {
+        "org/model": {"arch": "llama", "context_length": 8192, "block_count": 1, "embedding_length": 64, "head_count": 4}
+    }
+
+
+def _structure(arch: str, layers: int = 1) -> GgufStructure:
+    return GgufStructure(arch=arch, context_length=8192, block_count=layers, embedding_length=64, head_count=4)
+
+
+_FILE_FACTS = GgufFileFacts(file_bytes=1_000_000_000, tensor_bytes=999, token_embd_bytes=9, output_tied=True)
+
+
+async def _attach(
+    names: dict[str, GgufStructure], existing: LlamacppRegistry | None = None
+) -> tuple[list[LlamacppRegistryEntry], dict[str, GgufStructure]]:
+    entries = [
+        LlamacppRegistryEntry(name=name, url=f"https://huggingface.co/org/model/resolve/main/{name}.gguf", size="1.0GB") for name in names
+    ]
+
+    async def read(_session: object, url: str) -> tuple[GgufStructure, GgufFileFacts]:
+        return names[url.rsplit("/", 1)[1].removesuffix(".gguf")], _FILE_FACTS
+
+    with patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock(side_effect=read)):
+        return entries, await attach_facts(MagicMock(), entries, existing or LlamacppRegistry(), lambda _: None)
+
+
+@pytest.mark.asyncio
+async def test_the_structure_of_a_repository_is_the_one_most_of_its_files_have() -> None:
+    draft, real = _structure("eagle3"), _structure("gpt-oss", 24)
+
+    entries, structures = await _attach({"a-draft": draft, "b": real, "c": real})
+
+    assert structures == {"org/model": real}
+    assert [e.facts is not None for e in entries] == [False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_tie_between_structures_goes_to_the_validated_architecture() -> None:
+    unknown, validated = _structure("unvalidated-arch"), _structure("llama")
+
+    entries, structures = await _attach({"a": unknown, "b": validated})
+
+    assert structures == {"org/model": validated}
+    assert [e.facts is not None for e in entries] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_kept_entry_takes_part_in_the_vote_and_loses_its_facts_when_outvoted() -> None:
+    old, new = _structure("llama", 1), _structure("llama", 2)
+    url = "https://huggingface.co/org/model/resolve/main/a.gguf"
+    stored = LlamacppRegistry(
+        llms=[LlamacppRegistryEntry(name="a", url=url, size="1.0GB", facts=_FILE_FACTS)], structures={"org/model": old}
+    )
+
+    entries, structures = await _attach({"a": old, "b": new, "c": new}, existing=stored)
+
+    assert structures == {"org/model": new}
+    assert [e.facts is not None for e in entries] == [False, True, True]
+
+
+def _entries(count: int) -> list[LlamacppRegistryEntry]:
+    return [
+        LlamacppRegistryEntry(name=f"org/m{i}-q8-0", url=f"https://huggingface.co/org/m{i}/resolve/main/m.gguf", size="1.0GB")
+        for i in range(count)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_marks_a_file_without_facts_and_reads_it_again_only_when_its_size_changes_or_on_request(
+    fake_hf: tuple[_FakeHuggingFace, str],
+) -> None:
+    fake, url = fake_hf
+    fake.blob = b"x" * 4096
+    messages: list[str] = []
+    async with aiohttp.ClientSession() as session:
+        first = [_entry(url, 4096)]
+        structures = await attach_facts(session, first, LlamacppRegistry(), lambda _: None)
+        assert (first[0].facts, first[0].facts_unavailable, len(fake.requests)) == (None, True, 1)
+        stored = LlamacppRegistry(llms=first, structures=structures)
+
+        again = [_entry(url, 4096)]
+        await attach_facts(session, again, stored, messages.append)
+        assert (again[0].facts_unavailable, len(fake.requests)) == (True, 1)
+
+        resized = [_entry(url, 5 * 1000**3)]
+        await attach_facts(session, resized, stored, lambda _: None)
+        assert len(fake.requests) == 2
+
+        forced = [_entry(url, 4096)]
+        await attach_facts(session, forced, stored, lambda _: None, retry_missing=True)
+
+    assert len(fake.requests) == 3
+    assert any("1 file(s) known to have no facts are not read again" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_does_not_mark_a_header_that_could_not_be_fetched() -> None:
+    entries = _entries(1)
+    messages: list[str] = []
+
+    with patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock(side_effect=HeaderFetchError("no route"))):
+        structures = await attach_facts(MagicMock(), entries, LlamacppRegistry(), messages.append)
+
+    assert (entries[0].facts, entries[0].facts_unavailable, structures) == (None, False, {})
+    assert any("no route" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_stops_when_five_header_reads_fail_in_a_row() -> None:
+    read = AsyncMock(side_effect=HeaderFetchError("rate limited"))
+
+    with (
+        patch("scripts.get_llamacpp_models.read_gguf_facts", new=read),
+        pytest.raises(HeadersStoppedError, match=f"{MAX_CONSECUTIVE_HEADER_FAILURES} GGUF header reads failed in a row") as stopped,
+    ):
+        await attach_facts(MagicMock(), _entries(12), LlamacppRegistry(), lambda _: None)
+
+    assert read.await_count == MAX_CONSECUTIVE_HEADER_FAILURES
+    assert stopped.value.structures == {}
+    assert "12 file(s) are still to read" in str(stopped.value)
+
+
+@pytest.mark.asyncio
+async def test_a_header_that_is_read_resets_the_count_of_failures_in_a_row() -> None:
+    entries = _entries(9)
+    failure = HeaderFetchError("rate limited")
+    read = AsyncMock(side_effect=[failure] * 4 + [None] + [failure] * 4)
+
+    with patch("scripts.get_llamacpp_models.read_gguf_facts", new=read):
+        await attach_facts(MagicMock(), entries, LlamacppRegistry(), lambda _: None)
+
+    assert [e.facts_unavailable for e in entries] == [False] * 4 + [True] + [False] * 4
+
+
+@pytest.mark.asyncio
+async def test_attach_facts_goes_on_when_one_file_raises_and_does_not_count_it_as_a_network_failure() -> None:
+    entries = _entries(7)
+    messages: list[str] = []
+    read = AsyncMock(side_effect=[ZeroDivisionError("boom")] * 6 + [None])
+
+    with patch("scripts.get_llamacpp_models.read_gguf_facts", new=read):
+        await attach_facts(MagicMock(), entries, LlamacppRegistry(), messages.append)
+
+    assert [e.facts_unavailable for e in entries] == [False] * 6 + [True]
+    assert any(entries[0].url in m and "boom" in m for m in messages)
+
+
+def test_preserve_facts_keeps_the_mark_of_a_file_without_facts_while_its_size_stays() -> None:
+    url = "https://huggingface.co/org/model/resolve/main/m.gguf"
+    existing = {"llms": [{"name": "org/model-q8-0", "url": url, "size": "2.0GB", "facts_unavailable": True}]}
+    same = LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="2.0GB")
+    resized = LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="2.9GB")
+
+    preserve_facts([same, resized], existing)
+
+    assert (same.facts_unavailable, resized.facts_unavailable) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_main_without_reading_facts_keeps_the_stored_ones(tmp_path: Path) -> None:
+    out = tmp_path / "llamacpp-min.json"
+    url = "https://huggingface.co/org/model/resolve/main/m.gguf"
+    facts = {"file_bytes": 1_000_000_000, "tensor_bytes": 999, "token_embd_bytes": 9, "output_tied": True}
+    structure = {"arch": "llama", "context_length": 8192, "block_count": 1, "embedding_length": 64, "head_count": 4}
+    out.write_text(
+        json.dumps(
+            {"llms": [{"name": "org/model-q8-0", "url": url, "size": "1.0GB", "facts": facts}], "structures": {"org/model": structure}}
+        )
+    )
+    entry = LlamacppRegistryEntry(name="org/model-q8-0", url=url, size="1.0GB")
+
+    with (
+        patch("scripts.get_llamacpp_models.fetch_llamacpp_entries", new=AsyncMock(return_value=[entry])),
+        patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock()) as read,
+    ):
+        await main(1, 0, 0, raw=True, output=str(out), read_facts=False)
+
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["llms"][0]["facts"] == facts
+    assert written["structures"] == {"org/model": structure}
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_main_writes_what_was_read_and_exits_with_an_error_when_the_header_reads_keep_failing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "llamacpp-min.json"
+    facts = GgufFileFacts(file_bytes=1_000_000_000, tensor_bytes=999, token_embd_bytes=9, output_tied=True)
+    structure = GgufStructure(arch="llama", context_length=8192, block_count=1, embedding_length=64, head_count=4)
+    reads = [(structure, facts)] + [HeaderFetchError("down")] * MAX_CONSECUTIVE_HEADER_FAILURES
+
+    with (
+        patch("scripts.get_llamacpp_models.fetch_llamacpp_entries", new=AsyncMock(return_value=_entries(8))),
+        patch("scripts.get_llamacpp_models.read_gguf_facts", new=AsyncMock(side_effect=reads)),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        await main(1, 0, 0, raw=True, output=str(out), read_facts=True)
+
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert exit_info.value.code == 1
+    assert [bool(e.get("facts")) for e in written["llms"]] == [True] + [False] * 7
+    assert list(written["structures"]) == ["org/m0"]
+    assert "GGUF header reads failed in a row" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_main_passes_retry_missing_to_the_facts_reading(tmp_path: Path) -> None:
+    out = tmp_path / "llamacpp-min.json"
+
+    with (
+        patch("scripts.get_llamacpp_models.fetch_llamacpp_entries", new=AsyncMock(return_value=_entries(1))),
+        patch("scripts.get_llamacpp_models.attach_facts", new=AsyncMock(return_value={})) as attach,
+    ):
+        await main(1, 0, 0, raw=True, output=str(out), read_facts=True, retry_missing=True)
+
+    assert attach.await_args is not None
+    assert attach.await_args.kwargs == {"retry_missing": True}

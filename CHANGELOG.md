@@ -8,11 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- Memory estimate of llama.cpp models before download, from model facts stored in the catalogue (no network).
 - Stable Diffusion 1.5 in the Stable Diffusion catalog.
 - Rerank and speaches can download models from private Hugging Face repositories.
 
 ### Changed
 
+- llama.cpp memory estimate is the need at the native context; custom and untested models show none.
 - **Breaking:** Finetune base models must be added as custom models and installed before starting a job.
 - The Finetune container no longer downloads from Hugging Face and gets no Hugging Face token.
 - Finetune base models with safetensors weights are downloaded without their copies in other formats.

@@ -4,15 +4,18 @@
 """Tests for scripts/utils/hf_common.py."""
 
 import json
+import re
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict
 
-from scripts.utils.hf_common import HfErrorKind, classify_hf_error, get_model_detail_cached
+from scripts.utils.hf_common import HfErrorKind, classify_hf_error, get_model_detail_cached, get_range_with_retry
 
 
 def _make_mock_session(json_data: object) -> MagicMock:
@@ -185,3 +188,96 @@ def test_classify_hf_error_maps_status_and_error_code(exc: Exception, expected: 
     result = classify_hf_error(exc)
 
     assert result is expected
+
+
+class _RangeServer:
+    """Answers a range request, after the given error statuses, from a blob; `ignore_range` makes it answer 200 with the whole blob."""
+
+    def __init__(self, blob: bytes, errors: list[int], *, ignore_range: bool = False) -> None:
+        self.blob = blob
+        self.errors = errors
+        self.ignore_range = ignore_range
+        self.requests = 0
+
+    async def handle(self, request: web.Request) -> web.Response:
+        self.requests += 1
+        if self.errors:
+            return web.Response(status=self.errors.pop(0), headers={"Retry-After": "0"} if len(self.errors) % 2 else {})
+        if self.ignore_range:
+            return web.Response(body=self.blob)
+        match = re.fullmatch(r"bytes=(\d+)-(\d+)", request.headers["Range"])
+        assert match
+        start, end = int(match.group(1)), min(int(match.group(2)), len(self.blob) - 1)
+        return web.Response(status=206, body=self.blob[start : end + 1], headers={"Content-Range": f"bytes {start}-{end}/{len(self.blob)}"})
+
+
+async def _get_range(server: _RangeServer, start: int, end: int, max_retries: int = 8) -> tuple[bytes, int | None]:
+    app = web.Application()
+    app.router.add_get("/file", server.handle)
+    async with TestServer(app) as test_server, aiohttp.ClientSession() as session:
+        return await get_range_with_retry(session, str(test_server.make_url("/file")), start, end, max_retries)
+
+
+@pytest.mark.asyncio
+async def test_get_range_returns_the_bytes_and_the_size_of_the_whole_file() -> None:
+    body, total = await _get_range(_RangeServer(bytes(range(100)), []), 10, 19)
+
+    assert (body, total) == (bytes(range(10, 20)), 100)
+
+
+@pytest.mark.asyncio
+async def test_get_range_reads_only_what_was_asked_from_a_server_that_ignores_the_range() -> None:
+    body, total = await _get_range(_RangeServer(bytes(range(100)), [], ignore_range=True), 0, 9)
+
+    assert (body, total) == (bytes(range(10)), 100)
+
+
+@pytest.mark.asyncio
+async def test_get_range_is_shorter_when_the_file_ends_first() -> None:
+    body, _ = await _get_range(_RangeServer(bytes(range(20)), [], ignore_range=True), 0, 99)
+
+    assert body == bytes(range(20))
+
+
+@pytest.mark.asyncio
+async def test_get_range_retries_on_429_and_5xx_and_then_succeeds() -> None:
+    server = _RangeServer(b"abcdef", [429, 503])
+
+    with patch("asyncio.sleep", AsyncMock()) as sleep:
+        body, total = await _get_range(server, 0, 5)
+
+    assert (body, total, server.requests) == (b"abcdef", 6, 3)
+    # The first answer names its delay (Retry-After), the second one gets the backoff of the second attempt.
+    assert {0.0, 6.0} <= {call.args[0] for call in sleep.await_args_list}
+
+
+@pytest.mark.asyncio
+async def test_get_range_waits_the_backoff_when_retry_after_is_a_date() -> None:
+    answers = [
+        web.Response(status=429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
+        web.Response(status=206, body=b"abc", headers={"Content-Range": "bytes 0-2/3"}),
+    ]
+
+    async def handle(_request: web.Request) -> web.Response:
+        return answers.pop(0)
+
+    app = web.Application()
+    app.router.add_get("/file", handle)
+    with patch("asyncio.sleep", AsyncMock()) as sleep:
+        async with TestServer(app) as test_server, aiohttp.ClientSession() as session:
+            body, total = await get_range_with_retry(session, str(test_server.make_url("/file")), 0, 2)
+
+    assert (body, total) == (b"abc", 3)
+    # The test server sleeps for zero on its own; the only wait of the client is the backoff of the first attempt.
+    assert [call.args[0] for call in sleep.await_args_list if call.args[0]] == [3.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("errors", "requests"), [([404], 1), ([429, 429, 429], 3)])
+async def test_get_range_raises_on_an_answer_that_is_final_or_after_the_last_retry(errors: list[int], requests: int) -> None:
+    server = _RangeServer(b"abcdef", errors)
+
+    with patch("asyncio.sleep", AsyncMock()), pytest.raises(aiohttp.ClientResponseError):
+        await _get_range(server, 0, 5, max_retries=3)
+
+    assert server.requests == requests

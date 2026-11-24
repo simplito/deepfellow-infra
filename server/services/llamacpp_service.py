@@ -16,7 +16,7 @@ import aiohttp
 from fastapi import HTTPException
 from pydantic import BaseModel, field_validator
 
-from scripts.get_llamacpp_models import DegradedFetchError, fetch_llamacpp_entries, preserve_jinja_flags
+from scripts.get_llamacpp_models import DegradedFetchError, fetch_llamacpp_entries, preserve_facts, preserve_jinja_flags
 from server.applicationcontext import get_base_url
 from server.config import get_main_dir
 from server.docker import DockerImage, DockerOptions
@@ -36,7 +36,7 @@ from server.models.models import (
     RetrieveModelOut,
     UninstallModelIn,
 )
-from server.models.registries import LlamacppRegistry
+from server.models.registries import GgufFileFacts, GgufStructure, LlamacppRegistry
 from server.models.services import (
     CatalogRefreshOut,
     InstallServiceIn,
@@ -57,6 +57,7 @@ from server.services.base2_service import (
     ModelConfig,
     container_internet_access_field,
 )
+from server.services.llamacpp_estimate import estimate_llamacpp
 from server.services.model_catalog_refresh import huggingface_refresh_guard
 from server.utils.core import (
     PromiseWithProgress,
@@ -68,7 +69,7 @@ from server.utils.core import (
     normalize_name,
     try_parse_pydantic,
 )
-from server.utils.files import get_gguf_arch_params, get_gguf_context_window
+from server.utils.files import get_gguf_context_window
 from server.utils.hardware import GpuInfo, HardwarePartInfo, IntelGpuInfo, NvidiaGpuInfo
 from server.utils.loading import Progress
 from server.utils.logger import logger
@@ -76,7 +77,6 @@ from server.utils.model_downloader import track_download_progress
 from server.utils.registry_client import image_without_registry_prefix, registry_for
 from server.utils.size_fetcher import fetch_file_size_from_url
 from server.utils.validators import clamp_non_positive_to_one
-from server.utils.vram_calculator import estimate_vram_gb, parse_cache_type_bits
 
 # Mirrors the `just get-llamacpp-models` release recipe (see justfile).
 _LLAMACPP_FETCH_PLAN = (200, 100, 50)  # top_by_downloads, top_by_likes, top_by_trending
@@ -90,6 +90,33 @@ class LlamacppModel(BaseModel):
     # Presence-only signal from `scripts/get_llamacpp_models.py` (a companion mmproj GGUF found
     # alongside this file in its HF repo listing). None means unresolved.
     supports_vision: bool | None = None
+    # What the memory estimate reads from the model file, stored with the catalogue by the release build. None for a custom model and for
+    # a catalogue entry that has no facts (added by a user's refresh, or its header could not be read): such a model gets no estimate.
+    structure: GgufStructure | None = None
+    facts: GgufFileFacts | None = None
+    # The estimate of this entry in GiB on a GPU and on a CPU, worked out when the entry is built: it is the need of the default
+    # installation at the model's native context, whatever the instance's settings or the free memory, and it needs no network
+    # (design.md, Decision 6). A listing reads it for every entry of the catalogue. None for a custom model and for an entry without facts.
+    estimate_gpu_gib: float | None = None
+    estimate_cpu_gib: float | None = None
+
+    def model_post_init(self, _context: object, /) -> None:
+        """Work out the estimates of a catalogue entry that has facts."""
+        if self.custom is None and self.structure is not None and self.facts is not None:
+            self.estimate_gpu_gib = self._estimate_gib(self.structure, self.facts, on_gpu=True)
+            self.estimate_cpu_gib = self._estimate_gib(self.structure, self.facts, on_gpu=False)
+
+    def _estimate_gib(self, structure: GgufStructure, facts: GgufFileFacts, *, on_gpu: bool) -> float | None:
+        try:
+            return estimate_llamacpp(structure, facts, on_gpu=on_gpu).gib
+        except Exception:
+            # Done for every entry at startup, so debug: a broken entry must not stop the service.
+            logger.debug("Memory estimate failed for llama.cpp model %r", self.url, exc_info=True)
+            return None
+
+    def estimate_gib(self, *, on_gpu: bool) -> float | None:
+        """Return the estimate of this catalogue entry for a GPU or a CPU instance."""
+        return self.estimate_gpu_gib if on_gpu else self.estimate_cpu_gib
 
 
 class LlamacppCustomModel(BaseModel):
@@ -112,7 +139,14 @@ def _read_models() -> dict[str, LlamacppModel]:
     with llamacpp_path.open(encoding="utf-8") as f:
         registry = LlamacppRegistry.model_validate_json(f.read())
         return {
-            entry.name: LlamacppModel(url=entry.url, size=entry.size, jinja=entry.jinja, supports_vision=entry.supports_vision)
+            entry.name: LlamacppModel(
+                url=entry.url,
+                size=entry.size,
+                jinja=entry.jinja,
+                supports_vision=entry.supports_vision,
+                structure=registry.structures.get(entry.repo_id or ""),
+                facts=entry.facts,
+            )
             for entry in registry.llms
         }
 
@@ -247,6 +281,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                 except model_catalog_refresh.CatalogTooSmallError as exc:
                     raise HTTPException(502, str(exc)) from exc
                 preserve_jinja_flags(entries, registry)
+                preserve_facts(entries, registry)
                 registry["llms"] = [e.model_dump() for e in entries]
                 model_catalog_refresh.atomic_write_json(llamacpp_path, registry)
 
@@ -360,7 +395,9 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                 ModelConfig(
                     model_id=x.id,
                     options=x.options,
-                    definition=self.models[instance][x.id].model_dump(mode="json")
+                    definition=self.models[instance][x.id].model_dump(
+                        mode="json", exclude={"structure", "facts", "estimate_gpu_gib", "estimate_cpu_gib"}
+                    )
                     if x.id in self.models[instance]
                     else self._get_persisted_model_definition(instance, x.id),
                     container_name=x.docker.container_name,
@@ -488,31 +525,33 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
         cuda_buffer_regex = re.compile(r"CUDA\d+\s+(?:model buffer|KV buffer|compute buffer)\s+size\s*=\s*([\d.]+)\s*MiB")
         return sum((float(m.group(1)) for m in cuda_buffer_regex.finditer(raw)), 0.0)
 
-    async def _get_vram_estimate(self, instance: str, model_id: str) -> float | None:
-        """Return estimated VRAM usage in GB from GGUF metadata as fallback."""
-        info = self.get_instance_installed_info(instance)
+    def _instance_runs_on_gpu(self, instance: str) -> bool | None:
+        """Return whether the instance runs on a GPU, or None when its hardware cannot be told.
 
-        if (
-            (model_info := info.models.get(model_id))
-            and (model_path := model_info.model_path)
-            and (arch := await get_gguf_arch_params(model_path))
-        ):
-            try:
-                weights_bytes = model_path.stat().st_size
-            except FileNotFoundError:
-                return None
+        The estimate was measured on NVIDIA cards (CUDA) only, so an instance on a GPU of another make gets no figure.
+        """
+        try:
+            hardware = self.get_specified_hardware_parts(self.get_instance_installed_info(instance).parsed_options.hardware)
+        except Exception:
+            # Polled every few seconds, so debug: a broken estimate must not break the model list.
+            logger.debug("Cannot tell the hardware of llama.cpp instance %r", instance, exc_info=True)
+            return None
+        gpus = [part for part in hardware if isinstance(part, GpuInfo)]
+        if not gpus:
+            return False
+        return True if all(isinstance(gpu, NvidiaGpuInfo) for gpu in gpus) else None
 
-            llamacpp_default_context_window = 512
-            num_ctx = model_info.context_window or llamacpp_default_context_window
-            cache_bit = parse_cache_type_bits(info.parsed_options.kv_cache_type)
-            num_parallel = info.parsed_options.num_parallel
-            try:
-                return estimate_vram_gb(arch, weights_bytes, num_ctx, cache_bit, num_parallel)
-            except Exception:
-                # Polled every few seconds per model, so debug — a broken estimate must not break the model list.
-                logger.debug("VRAM estimate failed for llama.cpp model %r on %r (arch=%r)", model_id, instance, arch, exc_info=True)
+    def _get_catalog_estimate(self, instance: str, model_id: str, on_gpu: bool | None = None) -> float | None:
+        """Return the memory estimate in GiB of a catalogue model from the facts stored with its entry, or None when there is none.
 
-        return None
+        A listing works the hardware of the instance out once and passes it in; None means to work it out here.
+        """
+        model = self.models[instance].get(model_id)
+        if model is None or model.facts is None:
+            return None
+        if on_gpu is None:
+            on_gpu = self._instance_runs_on_gpu(instance)
+        return None if on_gpu is None else model.estimate_gib(on_gpu=on_gpu)
 
     async def _get_vram_from_logs(self, instance: str, model_id: str) -> float | None:
         """Return actual GPU VRAM usage in GiB for an installed llama.cpp model by parsing its container logs."""
@@ -528,16 +567,19 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
 
         return None
 
-    async def _get_cached_vram_estimate(self, instance_name: str, model_id: str, is_loaded: bool) -> float | None:
+    async def _get_cached_vram_estimate(
+        self, instance_name: str, model_id: str, is_loaded: bool, on_gpu: bool | None = None
+    ) -> float | None:
+        """Return the measured figure of a loaded model, else the estimate of its catalogue entry (also for a model that is not loaded)."""
         cache_key = (instance_name, model_id)
         if not is_loaded:
             self._vram_cache.pop(cache_key, None)
-            return None
+            return self._get_catalog_estimate(instance_name, model_id, on_gpu)
         if cache_key in self._vram_cache:
             return self._vram_cache[cache_key]
         vram_estimate_gb = await self._get_vram_from_logs(instance_name, model_id)
         if vram_estimate_gb is None:
-            vram_estimate_gb = await self._get_vram_estimate(instance_name, model_id)
+            vram_estimate_gb = self._get_catalog_estimate(instance_name, model_id, on_gpu)
         if vram_estimate_gb is not None:
             self._vram_cache[cache_key] = vram_estimate_gb
         return vram_estimate_gb
@@ -556,6 +598,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
                 continue
 
             info = self.get_instance_installed_info(instance_name)
+            on_gpu = self._instance_runs_on_gpu(instance_name)
             for model_id, model in instance_models.items():
                 installed = (
                     info.models[model_id].get_info() if model_id in info.models else self._get_model_installed_info(instance_name, model_id)
@@ -563,7 +606,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
 
                 if filters.installed is None or filters.installed == bool(installed):
                     is_loaded = model_id in info.models
-                    vram_estimate_gb = await self._get_cached_vram_estimate(instance_name, model_id, is_loaded)
+                    vram_estimate_gb = await self._get_cached_vram_estimate(instance_name, model_id, is_loaded, on_gpu)
                     out_list.append(
                         RetrieveModelOut(
                             id=model_id,

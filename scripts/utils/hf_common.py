@@ -74,6 +74,51 @@ async def get_json_with_retry(session: aiohttp.ClientSession, url: str, params: 
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+async def _read_up_to(resp: aiohttp.ClientResponse, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = await resp.content.read(min(remaining, 1 << 20))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    """Return the seconds to wait before the next attempt: the `Retry-After` seconds, or the backoff when it is missing or is a date."""
+    backoff = min(3.0 * 2.0**attempt, 60.0)
+    try:
+        return float(retry_after) if retry_after else backoff
+    except ValueError:
+        return backoff
+
+
+async def get_range_with_retry(
+    session: aiohttp.ClientSession, url: str, start: int, end: int, max_retries: int = 8
+) -> tuple[bytes, int | None]:
+    """GET the bytes `start`..`end` (inclusive) of a file, retrying like `get_json_with_retry` on 429 and 5xx.
+
+    Returns the bytes and the size of the whole file when the answer states it. A server that ignores `Range` and answers 200 is read
+    only up to the bytes asked for, so a file is never downloaded whole by accident.
+    """
+    for attempt in range(max_retries):
+        async with session.get(url, headers={"Range": f"bytes={start}-{end}"}) as resp:
+            try:
+                resp.raise_for_status()
+            except aiohttp.ClientResponseError as exc:
+                if (exc.status != 429 and exc.status < 500) or attempt == max_retries - 1:
+                    raise
+                await asyncio.sleep(_retry_delay(resp.headers.get("Retry-After"), attempt))
+                continue
+            body = await _read_up_to(resp, end - start + 1)
+            content_range = re.fullmatch(r"bytes \d+-\d+/(\d+)", resp.headers.get("Content-Range", ""))
+            total = int(content_range.group(1)) if content_range else resp.content_length
+            return body, total
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _model_detail_cache_path(cache_dir: Path, model_id: str) -> Path:
     return cache_dir / f"{model_id.replace('/', '--')}.json"
 

@@ -8,12 +8,14 @@ from pathlib import Path
 import pytest
 
 from server.utils.files import (
+    GgufTruncatedError,
     _parse_gguf_metadata,  # pyright: ignore[reportPrivateUsage]
     _parse_gguf_value,  # pyright: ignore[reportPrivateUsage]
     detect_context_window_from_path,
     get_gguf_arch_params,
     get_gguf_context_window,
     get_model_dir_context_window,
+    parse_gguf_header,
 )
 from server.utils.vram_calculator import ArchParams
 
@@ -418,3 +420,136 @@ def test_parse_gguf_metadata_breaks_when_no_room_for_val_type() -> None:
     result = _parse_gguf_metadata(header)
 
     assert result == {}
+
+
+def _kv_u32_array(key: str, values: list[int]) -> bytes:
+    key_bytes = key.encode()
+    body = struct.pack("<IQ", 4, len(values)) + b"".join(struct.pack("<I", v) for v in values)
+    return struct.pack("<Q", len(key_bytes)) + key_bytes + struct.pack("<I", 9) + body
+
+
+def _kv_string_array(key: str, values: list[str]) -> bytes:
+    key_bytes = key.encode()
+    body = struct.pack("<IQ", 8, len(values)) + b"".join(struct.pack("<Q", len(v)) + v.encode() for v in values)
+    return struct.pack("<Q", len(key_bytes)) + key_bytes + struct.pack("<I", 9) + body
+
+
+def _tensor_info(name: str, dims: tuple[int, ...], tensor_type: int, offset: int) -> bytes:
+    name_bytes = name.encode()
+    return (
+        struct.pack("<Q", len(name_bytes)) + name_bytes + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        + struct.pack("<IQ", tensor_type, offset)
+    )  # fmt: skip
+
+
+def _gguf_with_tensors(kv_pairs: list[bytes], tensors: list[bytes], version: int = 3) -> bytes:
+    header = b"GGUF" + struct.pack("<I", version) + struct.pack("<Q", len(tensors)) + struct.pack("<Q", len(kv_pairs))
+    return header + b"".join(kv_pairs) + b"".join(tensors)
+
+
+# Tensor tables modelled on three real files: Llama-3.2-1B (the output is tied to the token table), Qwen2.5-1.5B (a separate
+# output matrix) and Qwen3.5-2B (a hybrid: layer 0 is a linear-attention layer, layer 1 keeps attention).
+_TIED = [("token_embd.weight", (64, 100), 8, 0), ("blk.0.attn_k.weight", (64, 16), 8, 6400), ("blk.0.ffn_down.weight", (64, 64), 8, 7000)]
+_SEPARATE = [("token_embd.weight", (64, 100), 8, 0), ("blk.0.attn_k.weight", (64, 16), 8, 6400), ("output.weight", (64, 100), 8, 7000)]
+_HYBRID = [("blk.0.ssm_a", (16,), 0, 0), ("blk.0.attn_qkv.weight", (64, 48), 8, 64), ("blk.1.attn_k.weight", (64, 16), 8, 3400)]
+
+
+@pytest.mark.parametrize(
+    ("tensors", "file_size", "sizes"),
+    [
+        (_TIED, 64 + 12000, {"token_embd.weight": 6400, "blk.0.attn_k.weight": 600, "blk.0.ffn_down.weight": 5000}),
+        (_SEPARATE, 64 + 13000, {"token_embd.weight": 6400, "blk.0.attn_k.weight": 600, "output.weight": 6000}),
+        (_HYBRID, 64 + 5000, {"blk.0.ssm_a": 64, "blk.0.attn_qkv.weight": 3336, "blk.1.attn_k.weight": 1600}),
+    ],
+)
+def test_parse_gguf_header_sizes_follow_the_offsets(
+    tensors: list[tuple[str, tuple[int, ...], int, int]], file_size: int, sizes: dict[str, int]
+) -> None:
+    blob = _gguf_with_tensors([_kv_string("general.architecture", "llama")], [_tensor_info(*t) for t in tensors])
+    data_start = (len(blob) + 31) // 32 * 32
+
+    header = parse_gguf_header(blob, data_start + file_size - 64)
+
+    assert header.data_start == data_start
+    assert {t.name: t.nbytes for t in header.tensors} == sizes
+    assert header.architecture == "llama"
+    assert header.output_is_tied is ("output.weight" not in sizes)
+    if "token_embd.weight" in sizes:
+        assert header.token_embedding is not None
+        assert (header.token_embedding.dims, header.token_embedding.type) == ((64, 100), 8)
+    else:
+        assert header.token_embedding is None
+
+
+def test_parse_gguf_header_keeps_small_numeric_arrays_and_counts_the_vocabulary() -> None:
+    kv = [
+        _kv_u32_array("llama.attention.head_count_kv", [8, 8, 0, 8]),
+        _kv_u32_array("tokenizer.ggml.token_type", list(range(300))),
+        _kv_string_array("tokenizer.ggml.tokens", ["a", "bb", "ccc"]),
+        _kv_string("tokenizer.chat_template", "x"),
+        _kv_string("general.name", "Llama"),
+        _kv_uint32("llama.block_count", 4),
+    ]
+    blob = _gguf_with_tensors(kv, [_tensor_info("token_embd.weight", (4, 3), 0, 0)])
+
+    header = parse_gguf_header(blob, len(blob) + 128)
+
+    assert header.metadata["llama.attention.head_count_kv"] == [8, 8, 0, 8]
+    assert header.metadata["llama.block_count"] == 4
+    assert header.metadata["general.name"] == "Llama"
+    assert "tokenizer.ggml.token_type" not in header.metadata
+    assert "tokenizer.chat_template" not in header.metadata
+    assert header.array_lengths["tokenizer.ggml.token_type"] == 300
+
+
+def test_parse_gguf_header_rejects_an_alignment_that_is_not_a_positive_integer() -> None:
+    zero = _gguf_with_tensors([_kv_uint32("general.alignment", 0)], [_tensor_info(*t) for t in _TIED])
+    array = _gguf_with_tensors([_kv_u32_array("general.alignment", [32])], [_tensor_info(*t) for t in _TIED])
+    text = _gguf_with_tensors([_kv_string("general.alignment", "32")], [_tensor_info(*t) for t in _TIED])
+
+    for blob in (zero, array, text):
+        with pytest.raises(ValueError, match=r"Invalid general\.alignment"):
+            parse_gguf_header(blob, 20000)
+
+
+def test_parse_gguf_header_reports_a_chunk_that_ends_inside_the_tensor_table() -> None:
+    blob = _gguf_with_tensors([_kv_string("general.architecture", "llama")], [_tensor_info(*t) for t in _TIED])
+
+    with pytest.raises(GgufTruncatedError):
+        parse_gguf_header(blob[:-10], 20000)
+
+
+def test_parse_gguf_header_reports_a_chunk_that_ends_inside_a_string_array() -> None:
+    blob = _gguf_with_tensors([_kv_string_array("tokenizer.ggml.tokens", ["abc", "defgh"])], [])
+
+    with pytest.raises(GgufTruncatedError):
+        parse_gguf_header(blob[:-3], 1000)
+
+
+@pytest.mark.parametrize("data", [b"", b"NOTGGUF" + bytes(40), b"GGUF" + struct.pack("<IQQ", 1, 0, 0)])
+def test_parse_gguf_header_rejects_what_is_not_gguf_v2_or_v3(data: bytes) -> None:
+    with pytest.raises(ValueError, match="GGUF"):
+        parse_gguf_header(data, 100)
+
+
+def test_parse_gguf_header_rejects_an_array_of_a_type_it_does_not_know() -> None:
+    key = b"x.array"
+    blob = _gguf_with_tensors([struct.pack("<Q", len(key)) + key + struct.pack("<I", 9) + struct.pack("<IQ", 99, 1) + bytes(8)], [])
+
+    with pytest.raises(ValueError, match="array item type"):
+        parse_gguf_header(blob, 1000)
+
+
+def test_parse_gguf_header_rejects_a_value_of_a_type_it_does_not_know() -> None:
+    key = b"x.value"
+    blob = _gguf_with_tensors([struct.pack("<Q", len(key)) + key + struct.pack("<I", 99) + bytes(8)], [])
+
+    with pytest.raises(ValueError, match="value type"):
+        parse_gguf_header(blob, 1000)
+
+
+def test_parse_gguf_header_reports_a_chunk_that_ends_inside_a_numeric_array() -> None:
+    blob = _gguf_with_tensors([_kv_u32_array("llama.attention.head_count_kv", [1, 2, 3, 4])], [])
+
+    with pytest.raises(GgufTruncatedError):
+        parse_gguf_header(blob[:-6], 1000)
