@@ -123,6 +123,10 @@ async def _model_not_found() -> None:
     raise OpenAIHTTPException(404, "Model not found gpt-x", "invalid_request_error", "model_not_found")
 
 
+async def _model_param() -> None:
+    raise OpenAIHTTPException(400, "Model a/b is not installed", "invalid_request_error", "model_not_found", param="model")
+
+
 async def _validated(body: _Body) -> None:
     pass
 
@@ -147,6 +151,7 @@ def app() -> FastAPI:
     app.add_api_route("/reported", _reported, methods=["GET"])
     app.add_api_route("/missing", _missing, methods=["GET"])
     app.add_api_route("/model-not-found", _model_not_found, methods=["GET"])
+    app.add_api_route("/model-param", _model_param, methods=["GET"])
     app.add_api_route("/app-error", _app_error, methods=["GET"])
     app.add_api_route("/promise-install", _promise_install, methods=["POST"])
     app.add_api_route("/validated", _validated, methods=["POST"])
@@ -408,3 +413,17 @@ def test_handle_http_and_validation_errors_are_not_reported_to_sentry(
     client.request(method, path, json={})
 
     assert mock_capture_exception.call_count == 0
+
+
+def test_handle_http_exception_reports_the_param_an_openai_exception_names(client: TestClient):
+    resp = client.get("/model-param")
+
+    assert resp.status_code == 400
+    assert resp.json() == {
+        "error": {
+            "message": "Model a/b is not installed",
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": "model_not_found",
+        }
+    }

@@ -109,6 +109,8 @@ class SimpleEndpoint[T](NamedTuple):
 
 class CustomEndpoint(NamedTuple):
     on_request: CustomEndpointCallback
+    before_request: Callable[[Request], Awaitable[None]] | None = None
+    """Runs before the request counts as a call to the endpoint, so a request it refuses (by raising) isn't the endpoint's error."""
 
 
 class McpEndpoint(NamedTuple):
@@ -673,6 +675,10 @@ class ProxyOptions:
     # Chat/legacy completions proxies only. True forwards backend-specific fields (see CHAT_COMPLETION_EXTRA_FIELDS) — for
     # self-hosted backends and other DF-Infra nodes. False (default) strips them — for remote providers that reject unknown fields.
     forward_extra_fields: bool = False
+    # Custom-endpoint proxies only. Called with the request and the path after the prefix, before the request is counted as a call
+    # to the endpoint or sent upstream; may raise `HTTPException` to refuse the request. Return the body it had to read to look inside
+    # (the request stream is then spent), or None to have the body streamed as usual - so only requests the hook cares about are buffered.
+    inspect_request: Callable[[Request, str], Awaitable[bytes | None]] | None = None
 
     async def get_request_headers(self, request: Request | None) -> dict[str, str]:
         """Get request headers, merging in freshly-computed dynamic headers (e.g. a live OAuth token) last."""
@@ -750,14 +756,14 @@ async def _make_request_with_reauth(
     return await make_upstream_request(url=url, method=method, data=data, headers=headers | new_headers, timeout=timeout)
 
 
-async def _read_body_with_limit(request: Request, max_bytes: int) -> bytes:
+async def read_body_with_limit(request: Request, max_bytes: int) -> bytes:
     """Buffer `request`'s body, raising 413 instead of growing past `max_bytes`."""
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(413, f"Request body exceeds the {max_bytes}-byte limit for this MCP proxy endpoint.")
+            raise HTTPException(413, f"Request body exceeds the {max_bytes}-byte limit for this endpoint.")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -1182,27 +1188,41 @@ class EndpointRegistry:
     ) -> RegistrationId:
         """Register custom endpoint as a proxy."""
 
+        def get_sub_path(request: Request) -> str:
+            if options.forward_full_path:
+                return request.path_params["full_path"]
+            return request.path_params["full_path"].partition("/")[2]
+
         async def on_request(request: Request) -> StreamingResponse:
             headers = await options.get_request_headers(request)
             headers["content-type"] = request.headers.get("content-type") or "application/octet-stream"
-            if options.forward_full_path:
-                sub_path = request.path_params["full_path"]
-            else:
-                _, _, sub_path = request.path_params["full_path"].partition("/")
+            sub_path = get_sub_path(request)
             full_url = Utils.join_url(options.url, sub_path) if sub_path else options.url
             if request.url.query:
                 full_url = f"{full_url}?{request.url.query}"
+            # Only requests routed through `before_request` carry it; a direct call (the model tester's health probe) streams as before
+            inspected_body: bytes | None = getattr(request.state, "inspected_body", None) if options.inspect_request else None
             return (
                 await make_upstream_request(
                     url=full_url,
                     method=request.method,
-                    data=request.stream(),
+                    data=request.stream() if inspected_body is None else inspected_body,
                     headers=headers,
                     timeout=ClientTimeout(total=None, sock_connect=30, sock_read=options.read_timeout_seconds),
                 )
             ).as_streaming_response(options.allowed_response_headers)
 
-        return self.register_custom_endpoint(url, props, CustomEndpoint(on_request=on_request), registration_options)
+        before_request: Callable[[Request], Awaitable[None]] | None = None
+        if inspect_request := options.inspect_request:
+
+            async def inspect(request: Request) -> None:
+                request.state.inspected_body = await inspect_request(request, get_sub_path(request))
+
+            before_request = inspect
+
+        return self.register_custom_endpoint(
+            url, props, CustomEndpoint(on_request=on_request, before_request=before_request), registration_options
+        )
 
     def unregister_custom_endpoint(self, model: str, registration_id: RegistrationId) -> None:
         """Unregister custom endpoint."""
@@ -1243,7 +1263,7 @@ class EndpointRegistry:
             if options.on_reauth:
                 # Buffered (not streamed) so a 401-triggered retry can replay the body; size-capped to bound memory use.
                 # Only needed for OAuth-enabled proxies — everything else keeps streaming the body straight through.
-                body = await _read_body_with_limit(request, _MCP_PROXY_MAX_BODY_BYTES)
+                body = await read_body_with_limit(request, _MCP_PROXY_MAX_BODY_BYTES)
                 response = await _make_request_with_reauth(full_url, request.method, body, headers, options, timeout=self._proxy_timeout)
             else:
                 response = await make_upstream_request(
@@ -1859,6 +1879,9 @@ class EndpointRegistry:
             if route:
                 raise OpenAIHTTPException(503, f"Route {route} is not available for prefix {prefix}", "api_error", "route_unavailable")
             raise HTTPException(400, "Given url is not supported")
+
+        if endpoint.endpoint.before_request:
+            await endpoint.endpoint.before_request(request)
 
         async def func() -> StarletteResponse:
             return await endpoint.endpoint.on_request(request)

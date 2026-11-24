@@ -37,7 +37,7 @@ _SERVICES: list[tuple[type[BaseModel], type[Base2Service[Any, Any]], bool]] = [
     (SpeachesAIOptions, SpeachesAIService, False),
     (SDOptions, StableDiffusionService, True),
     (RerankOptions, RerankService, False),
-    (FinetuneOptions, FinetuneService, True),
+    (FinetuneOptions, FinetuneService, False),
 ]
 
 

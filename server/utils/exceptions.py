@@ -60,10 +60,19 @@ class DockerComposeStartError(AppError):
 class OpenAIHTTPException(HTTPException):
     """HTTPException carrying an explicit OpenAI error `type` and `code`."""
 
-    def __init__(self, status_code: int, detail: str, error_type: str, code: str | None = None, headers: dict[str, str] | None = None):
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        error_type: str,
+        code: str | None = None,
+        headers: dict[str, str] | None = None,
+        param: str | None = None,
+    ):
         super().__init__(status_code, detail, headers)
         self.error_type = error_type
         self.code = code
+        self.param = param
 
 
 def still_loading_error(kind: Literal["Model", "Service"], name: str) -> HTTPException:

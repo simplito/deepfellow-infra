@@ -39,7 +39,7 @@ describe("getInternetAccessNotice", () => {
   it.each([
     ["custom", "fetches data itself"],
     ["mcp", "web search"],
-    ["finetune", "rejected"],
+    ["finetune", "DeepFellow Infra downloads"],
   ])("explains what isolation means for %s", (service, text) => {
     expect(
       getInternetAccessNotice(CONTAINER_INTERNET_ACCESS_FIELD, false, service)
@@ -105,22 +105,15 @@ describe("getInternetAccessNotice for a non-default instance", () => {
 });
 
 describe("getInternetAccessNotice when the switch is on", () => {
-  it("does not suggest turning it off for finetune", () => {
-    const notice = getInternetAccessNotice(
-      CONTAINER_INTERNET_ACCESS_FIELD,
-      true,
-      "finetune",
-    );
-    expect(notice?.text).not.toContain("Turn this off");
-    expect(notice?.text).toContain("cannot be isolated");
-  });
-
-  it("suggests turning it off for other services", () => {
-    const notice = getInternetAccessNotice(
-      CONTAINER_INTERNET_ACCESS_FIELD,
-      true,
-      "ollama",
-    );
-    expect(notice?.text).toContain("Turn this off");
-  });
+  it.each(["ollama", "finetune"])(
+    "suggests turning it off for %s",
+    (service) => {
+      const notice = getInternetAccessNotice(
+        CONTAINER_INTERNET_ACCESS_FIELD,
+        true,
+        service,
+      );
+      expect(notice?.text).toContain("Turn this off");
+    },
+  );
 });

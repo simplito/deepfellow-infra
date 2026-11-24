@@ -17,7 +17,7 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.testclient import TestClient
 from prometheus_client import CollectorRegistry
 from pydantic import BaseModel, ValidationError
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, State
 
 import server.endpointregistry as _er_module
 from server.api.openai import router as openai_router
@@ -38,7 +38,6 @@ from server.endpointregistry import (
     SimpleEndpoint,
     _classify_error,  # pyright: ignore[reportPrivateUsage]
     _make_request_with_reauth,  # pyright: ignore[reportPrivateUsage]
-    _read_body_with_limit,  # pyright: ignore[reportPrivateUsage]
     _rewrite_sse_endpoint_events,  # pyright: ignore[reportPrivateUsage]
     _unwrap_json_text,  # pyright: ignore[reportPrivateUsage]
     get_tokenizer,
@@ -47,6 +46,7 @@ from server.endpointregistry import (
     post_json,
     post_json_rerank_sglang,
     post_json_responses,
+    read_body_with_limit,
 )
 from server.error_handlers import register_exception_handlers
 from server.metrics_registry import MetricsRegistry
@@ -3214,6 +3214,105 @@ async def test_register_custom_endpoint_as_proxy_container_never_receives_route(
     assert {k.lower() for k in mock_make_http_request.call_args.kwargs["headers"]} == {"content-type"}
 
 
+@pytest.mark.asyncio
+async def test_register_custom_endpoint_as_proxy_streams_body_when_inspector_reads_nothing():
+    inspect_request = AsyncMock(return_value=None)
+    reg = make_registry()
+    reg.register_custom_endpoint_as_proxy(
+        "chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://container:8000/", inspect_request=inspect_request),
+        RegistrationOptions(origin="local", id="local"),
+    )
+    request = make_proxied_custom_request("chunker/jobs", "local")
+    mock_http_response = MagicMock()
+    mock_http_response.as_streaming_response.return_value = StreamingResponse(_async_byte_stream(b"ok"))
+
+    with patch("server.endpointregistry.make_http_request", new_callable=AsyncMock, return_value=mock_http_response) as make_request:
+        await reg.execute_custom_endpoints("chunker/jobs", request, "local")
+
+    assert inspect_request.call_args.args == (request, "jobs")
+    assert make_request.call_args.kwargs["data"] is request.stream.return_value
+
+
+@pytest.mark.asyncio
+async def test_register_custom_endpoint_as_proxy_sends_body_the_inspector_read():
+    reg = make_registry()
+    reg.register_custom_endpoint_as_proxy(
+        "chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://container:8000/", inspect_request=AsyncMock(return_value=b'{"a": 1}')),
+        RegistrationOptions(origin="local", id="local"),
+    )
+    mock_http_response = MagicMock()
+    mock_http_response.as_streaming_response.return_value = StreamingResponse(_async_byte_stream(b"ok"))
+
+    with patch("server.endpointregistry.make_http_request", new_callable=AsyncMock, return_value=mock_http_response) as make_request:
+        await reg.execute_custom_endpoints("chunker/jobs", make_proxied_custom_request("chunker/jobs", "local"), "local")
+
+    assert make_request.call_args.kwargs["data"] == b'{"a": 1}'
+
+
+@pytest.mark.asyncio
+async def test_register_custom_endpoint_as_proxy_streams_body_when_called_without_before_request():
+    """The model tester calls `on_request` directly, so the inspector never ran and the request has no inspected body."""
+    inspect_request = AsyncMock(return_value=b'{"a": 1}')
+    reg = make_registry()
+    reg.register_custom_endpoint_as_proxy(
+        "chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://container:8000/", inspect_request=inspect_request),
+        RegistrationOptions(origin="local", id="local"),
+    )
+    request = make_proxied_custom_request("chunker/health", "local")
+    request.state = State()
+    mock_http_response = MagicMock()
+    mock_http_response.as_streaming_response.return_value = StreamingResponse(_async_byte_stream(b"ok"))
+
+    with patch("server.endpointregistry.make_http_request", new_callable=AsyncMock, return_value=mock_http_response) as make_request:
+        await reg.custom_endpoints.get_model("chunker").endpoint.on_request(request)  # pyright: ignore[reportOptionalMemberAccess]
+
+    assert inspect_request.call_count == 0
+    assert make_request.call_args.kwargs["data"] is request.stream.return_value
+
+
+@pytest.mark.asyncio
+async def test_register_custom_endpoint_as_proxy_refuses_request_when_inspector_raises():
+    reg = make_registry()
+    reg.register_custom_endpoint_as_proxy(
+        "chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://container:8000/", inspect_request=AsyncMock(side_effect=HTTPException(400, "nope"))),
+        RegistrationOptions(origin="local", id="local"),
+    )
+
+    with (
+        patch("server.endpointregistry.make_http_request", new_callable=AsyncMock) as make_request,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await reg.execute_custom_endpoints("chunker/jobs", make_proxied_custom_request("chunker/jobs", "local"), "local")
+
+    assert exc.value.status_code == 400
+    assert make_request.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_register_custom_endpoint_as_proxy_does_not_count_a_request_the_inspector_refuses():
+    """A refused request is the client's mistake, so it must not show up as a call to (or an error of) the endpoint."""
+    reg = make_registry()
+    reg.register_custom_endpoint_as_proxy(
+        "chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://container:8000/", inspect_request=AsyncMock(side_effect=HTTPException(400, "nope"))),
+        RegistrationOptions(origin="local", id="local"),
+    )
+
+    with patch.object(reg, "with_usage", new_callable=AsyncMock) as with_usage, pytest.raises(HTTPException):
+        await reg.execute_custom_endpoints("chunker/jobs", make_proxied_custom_request("chunker/jobs", "local"), "local")
+
+    assert with_usage.call_count == 0
+
+
 def make_mesh_transport(peer: EndpointRegistry, received_routes: list[str | None]) -> AsyncMock:
     async def make_http_request(url: str, method: str, data: object, headers: dict[str, str], timeout: object) -> MagicMock:
         received_routes.append(headers.get(ROUTE_HEADER))
@@ -4917,7 +5016,7 @@ async def test_read_body_with_limit_returns_full_body_under_limit():
     request = MagicMock()
     request.stream = lambda: _async_byte_stream(b"hello world")
 
-    body = await _read_body_with_limit(request, 1024)
+    body = await read_body_with_limit(request, 1024)
 
     assert body == b"hello world"
 
@@ -4928,7 +5027,7 @@ async def test_read_body_with_limit_raises_413_over_limit():
     request.stream = lambda: _async_byte_stream(b"way too much body")
 
     with pytest.raises(HTTPException) as exc_info:
-        await _read_body_with_limit(request, 4)
+        await read_body_with_limit(request, 4)
 
     assert exc_info.value.status_code == 413
 
