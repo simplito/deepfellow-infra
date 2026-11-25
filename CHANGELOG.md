@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Memory estimate of llama.cpp models before download, from model facts stored in the catalogue (no network).
 - Stable Diffusion 1.5 in the Stable Diffusion catalog.
 - Rerank and speaches can download models from private Hugging Face repositories.
+- `GET /v1/models` and `GET /v1/models/{model_id}` with `additional_data=true` report `props.registrations`: the `owned_by`, `type` and `origin` (`local` or `mesh`) of every registration behind a name, such as an alias over several services.
 
 ### Changed
 
@@ -28,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Requires `typer>=0.29.1` (was `>=0.20.0`), dropping click 9.0 deprecation warnings.
 - E2e upgrade prints the Infra stop time and saves shutdown diagnostics when Infra does not stop in time.
 - E2e cleanup reports an unreachable Infra in one error instead of one per model and service.
+- `/v1/models` and `/v1/models/{model_id}` report `owned_by: "mixed"` for a name whose registrations have different owners, instead of the owner of whichever registration came first. This includes a model served both by this node and by a mesh peer, since mesh registrations are owned by `mesh`/`mesh-ancestor`.
 
 ### Fixed
 
@@ -41,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Containers without internet access on Docker 28+ can no longer reach the host; older Docker versions show a warning when this option is turned off (it blocks the install only if you turned it off yourself; a default install records it as a service warning), including CVE-2024-29018 (DNS leak) on Docker older than 26.0.0 / 25.0.5 / 23.0.11.
 - Stable Diffusion keeps `container_internet_access` on by default until it is verified offline.
 - Installing a model on a non-default llama.cpp instance no longer fails with `invalid container name`.
+- `/v1/models` and `/v1/models/{model_id}` report the same `type`, `prefix`, `transport` and `tools`, and `endpoints` in the same order, for a name with several registrations after every restart; they no longer depend on registration order or on Python's per-process string hashing.
 
 ## [0.40.0] - 2026-11-18
 

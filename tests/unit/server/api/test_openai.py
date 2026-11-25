@@ -16,7 +16,7 @@ from server.api.openai import router
 from server.config import AppSettings
 from server.core.dependencies import auth_server, get_config, get_endpoint_registry
 from server.error_handlers import register_exception_handlers
-from server.models.api import ApiModel, ApiModelProps, ApiModels
+from server.models.api import ApiModel, ApiModelProps, ApiModelRegistration, ApiModels
 from server.utils.exceptions import OpenAIHTTPException
 
 
@@ -158,6 +158,67 @@ def test_get_model_with_additional_data_includes_alias_of(registry: MagicMock, c
 
     assert resp.status_code == 200
     assert resp.json()["props"]["alias_of"] == ["gpt-4"]
+
+
+def _make_mixed_alias() -> ApiModel:
+    registrations = [
+        ApiModelRegistration(owned_by="ollama", type="llm", origin="local"),
+        ApiModelRegistration(owned_by="openai", type="llm", origin="local"),
+    ]
+    props = ApiModelProps(private=False, type="llm", endpoints=["chat"], alias_of=["gpt-4", "llama3"], registrations=registrations)
+    return ApiModel(id="smart", object="model", created=0, owned_by="mixed", props=props)
+
+
+_MIXED_ALIAS_REGISTRATIONS = [
+    {"owned_by": "ollama", "type": "llm", "origin": "local"},
+    {"owned_by": "openai", "type": "llm", "origin": "local"},
+]
+
+
+def test_get_models_with_additional_data_includes_registrations(
+    registry: MagicMock, client: TestClient, auth_header: dict[str, str]
+) -> None:
+    registry.get_models = MagicMock(return_value=ApiModels(data=[_make_mixed_alias()]))
+
+    resp = client.get("/v1/models?additional_data=true", headers=auth_header)
+
+    assert resp.status_code == 200
+    (model,) = resp.json()["data"]
+    assert model["owned_by"] == "mixed"
+    assert model["props"]["registrations"] == _MIXED_ALIAS_REGISTRATIONS
+
+
+def test_get_model_with_additional_data_includes_registrations(
+    registry: MagicMock, client: TestClient, auth_header: dict[str, str]
+) -> None:
+    registry.get_model = MagicMock(return_value=_make_mixed_alias())
+
+    resp = client.get("/v1/models/smart?additional_data=true", headers=auth_header)
+
+    assert resp.status_code == 200
+    assert resp.json()["props"]["registrations"] == _MIXED_ALIAS_REGISTRATIONS
+
+
+def test_get_models_mixed_alias_without_additional_data_is_openai_shaped(
+    registry: MagicMock, client: TestClient, auth_header: dict[str, str]
+) -> None:
+    registry.get_models = MagicMock(return_value=ApiModels(data=[_make_mixed_alias()]))
+
+    resp = client.get("/v1/models", headers=auth_header)
+
+    assert resp.status_code == 200
+    assert resp.json()["data"] == [{"id": "smart", "object": "model", "created": 0, "owned_by": "mixed"}]
+
+
+def test_get_model_mixed_alias_without_additional_data_is_openai_shaped(
+    registry: MagicMock, client: TestClient, auth_header: dict[str, str]
+) -> None:
+    registry.get_model = MagicMock(return_value=_make_mixed_alias())
+
+    resp = client.get("/v1/models/smart", headers=auth_header)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"id": "smart", "object": "model", "created": 0, "owned_by": "mixed"}
 
 
 def test_get_model_passes_model_id_to_registry(registry: MagicMock, client: TestClient, auth_header: dict[str, str]) -> None:

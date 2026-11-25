@@ -45,10 +45,15 @@ async def on_models(
 ) -> ApiModels | ApiModelsCompatible:
     """Process models request.
 
-    Set `additional_data=true` to also get `props` (context window, type, endpoints, and in
-    `alias_of` the models an alias points to) plus `usage` (in-flight requests; a snapshot, not
+    Set `additional_data=true` to also get `props` (context window, type, endpoints, in
+    `alias_of` the models an alias points to, and in `registrations` the `owned_by`, `type` and
+    `origin` of every registration behind the name) plus `usage` (in-flight requests; a snapshot, not
     refreshed, for models received from a parent node) and `capacity` per model — omitted by
     default for strict OpenAI-compatibility, so plain OpenAI SDK clients never see it.
+
+    `owned_by` is `mixed` for a name whose registrations have different owners: different services,
+    or this node and a mesh peer. Every per-model field is independent of the order the
+    registrations were added in.
     """
     models = endpoint_registry.get_models()
     return models if additional_data else ApiModelsCompatible(**models.model_dump())
@@ -91,10 +96,14 @@ async def on_model(
 ) -> ApiModel | ApiModelCompatible:
     """Process model request.
 
-    Set `additional_data=true` to also get `props` (context window, type, endpoints, and in
-    `alias_of` the models an alias points to) plus `usage` (in-flight requests; a snapshot, not
+    Set `additional_data=true` to also get `props` (context window, type, endpoints, in
+    `alias_of` the models an alias points to, and in `registrations` the `owned_by`, `type` and
+    `origin` of every registration behind the name) plus `usage` (in-flight requests; a snapshot, not
     refreshed, for models received from a parent node) and `capacity` — omitted by default for
     strict OpenAI-compatibility, so plain OpenAI SDK clients never see it.
+
+    `owned_by` is `mixed` for a name whose registrations have different owners: different services,
+    or this node and a mesh peer.
     """
     model = endpoint_registry.get_model(model_id)
     return model if additional_data else ApiModelCompatible(**model.model_dump())

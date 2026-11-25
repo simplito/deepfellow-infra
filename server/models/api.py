@@ -597,11 +597,25 @@ class Model(BaseModel):
         return data
 
 
+class ApiModelRegistration(BaseModel):
+    """One registration behind a name listed by `/v1/models`."""
+
+    owned_by: str
+    """Who registered it: usually the service type (e.g. `ollama`, `openai`), `local` when a service sets none,
+    or `mesh`/`mesh-ancestor` for a model from another node."""
+    type: str
+    """Registration type, e.g. `llm-v2-v3`."""
+    origin: Literal["local", "mesh"]
+    """`local` for this node (cloud providers included), `mesh` for another node; peer addresses are never exposed."""
+
+
 class ApiModelProps(ModelProps):
     """`ModelProps` as reported by `/v1/models`, with fields derived from the whole registry entry."""
 
     alias_of: list[str] = []
     """Names of the models this entry is an alias of; renames are never reported."""
+    registrations: list[ApiModelRegistration] = []
+    """Every registration behind this name, one entry each, in a stable order independent of registration order."""
 
 
 class ApiModel(BaseModel):

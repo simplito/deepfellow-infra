@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
 import asyncio
+import itertools
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import aiohttp
@@ -24,6 +25,7 @@ from server.api.openai import router as openai_router
 from server.config import AppSettings
 from server.core.dependencies import auth_server, get_config, get_endpoint_registry
 from server.endpointregistry import (
+    MIXED_OWNED_BY,
     ROUTE_HEADER,
     ChatCompletionEndpoint,
     CustomEndpoint,
@@ -1203,7 +1205,7 @@ def test_get_model_available_endpoints_aggregates():
         RegistrationOptions(origin="local"),
     )
 
-    endpoints = ep.get_model_available_endpoints(ep.models["gpt-4"])
+    endpoints = ep.get_model_available_endpoints(ep.sorted_registrations(ep.models["gpt-4"]))
 
     assert "chat" in endpoints
     assert "completions" in endpoints
@@ -6087,7 +6089,7 @@ def test_get_model_prefix_returns_prefix_when_set() -> None:
     props.prefix = "my-prefix"
     ep.add_model("model1", props, SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_prefix(ep.models["model1"])
+    result = ep.get_model_prefix(ep.sorted_registrations(ep.models["model1"]))
 
     assert result == "my-prefix"
 
@@ -6096,7 +6098,7 @@ def test_get_model_prefix_returns_none_when_no_prefix() -> None:
     ep = make_endpoint()
     ep.add_model("model1", make_props(), SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_prefix(ep.models["model1"])
+    result = ep.get_model_prefix(ep.sorted_registrations(ep.models["model1"]))
 
     assert result is None
 
@@ -6107,7 +6109,7 @@ def test_get_model_transport_returns_transport_when_set() -> None:
     props.transport = "streamable_http"
     ep.add_model("model1", props, SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_transport(ep.models["model1"])
+    result = ep.get_model_transport(ep.sorted_registrations(ep.models["model1"]))
 
     assert result == "streamable_http"
 
@@ -6116,7 +6118,7 @@ def test_get_model_transport_returns_none_when_no_transport() -> None:
     ep = make_endpoint()
     ep.add_model("model1", make_props(), SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_transport(ep.models["model1"])
+    result = ep.get_model_transport(ep.sorted_registrations(ep.models["model1"]))
 
     assert result is None
 
@@ -6127,7 +6129,7 @@ def test_get_model_tools_returns_tools_when_set() -> None:
     props.tools = [McpToolInfo(name="search", description="web search")]
     ep.add_model("model1", props, SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_tools(ep.models["model1"])
+    result = ep.get_model_tools(ep.sorted_registrations(ep.models["model1"]))
 
     assert len(result) == 1
     assert result[0].name == "search"
@@ -6137,9 +6139,240 @@ def test_get_model_tools_returns_empty_when_no_tools() -> None:
     ep = make_endpoint()
     ep.add_model("model1", make_props(), SimpleEndpoint(on_request=AsyncMock()), "mcp", RegistrationOptions(origin="local"))
 
-    result = ep.get_model_tools(ep.models["model1"])
+    result = ep.get_model_tools(ep.sorted_registrations(ep.models["model1"]))
 
     assert result == []
+
+
+# ---------------------------------------------------------------------------
+# Several registrations behind one name: summary fields independent of order
+# ---------------------------------------------------------------------------
+
+
+class _Reg(NamedTuple):
+    name: str
+    type: str
+    origin: str
+    owned_by: str
+    transport: str | None = None
+    tools: tuple[str, ...] = ()
+    prefix: str | None = None
+    endpoints: tuple[str, ...] = ("chat",)
+
+
+def _add_registrations(ep: "Endpoint[Any]", regs: "Sequence[_Reg]", alias: str | None = None) -> None:
+    for i, reg in enumerate(regs):
+        props = make_props(type=reg.type, endpoints=list(reg.endpoints))
+        props.transport = reg.transport
+        props.prefix = reg.prefix
+        props.tools = [McpToolInfo(name=tool) for tool in reg.tools]
+        ep.add_model(
+            reg.name,
+            props,
+            SimpleEndpoint(on_request=AsyncMock()),
+            reg.type,
+            RegistrationOptions(origin=reg.origin, owned_by=reg.owned_by, alias=alias, id=f"reg-{i}"),
+        )
+
+
+_MIXED_ALIAS_REGS = (
+    _Reg("llama3", "llm-v2", "local", "ollama", endpoints=("chat",)),
+    _Reg("gpt-4", "llm", "local", "openai", endpoints=("responses", "chat")),
+    _Reg("gpt-4", "llm", "local", "openai", endpoints=("responses", "chat")),
+    _Reg("gemma", "llm", "http://10.0.0.5:8086", "mesh", endpoints=("completions",)),
+)
+
+
+def test_get_model_owned_by_returns_common_owner_of_all_registrations() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, [_Reg("gpt-4", "llm", "local", "openai"), _Reg("gpt-4", "llm", "local", "openai")])
+
+    result = ep.get_model_owned_by(ep.models["gpt-4"])
+
+    assert result == "openai"
+
+
+def test_get_model_owned_by_returns_mixed_when_registrations_have_different_owners() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, [_Reg("llama3", "llm", "local", "ollama"), _Reg("gpt-4", "llm", "local", "openai")], alias="smart")
+
+    result = ep.get_model_owned_by(ep.models["smart"])
+
+    assert result == MIXED_OWNED_BY == "mixed"
+
+
+@pytest.mark.parametrize("types", [("llm-v2", "llm"), ("llm", "llm-v2")])
+def test_get_model_type_prefers_full_llm_type_over_suffixed_one(types: tuple[str, str]) -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, [_Reg("m", types[0], "local", "ollama"), _Reg("m", types[1], "local", "vllm")])
+
+    result = ep.get_model_type(ep.models["m"])
+
+    assert result == "llm"
+
+
+@pytest.mark.parametrize("mesh_first", [True, False])
+def test_mcp_transport_and_tools_come_from_local_registration_whatever_the_order(mesh_first: bool) -> None:
+    ep = make_endpoint()
+    local = _Reg("search", "mcp", "local", "mcp", transport="streamable_http", tools=("local-tool",))
+    mesh = _Reg("search", "mcp", "http://10.0.0.5:8086", "mesh", transport="sse", tools=("mesh-tool",))
+    _add_registrations(ep, [mesh, local] if mesh_first else [local, mesh])
+
+    transport = ep.get_model_transport(ep.sorted_registrations(ep.models["search"]))
+    tools = ep.get_model_tools(ep.sorted_registrations(ep.models["search"]))
+
+    assert transport == "streamable_http"
+    assert [tool.name for tool in tools] == ["local-tool"]
+
+
+@pytest.mark.parametrize("mesh_first", [True, False])
+def test_get_model_owned_by_is_mixed_for_model_served_here_and_by_mesh_peer(mesh_first: bool) -> None:
+    ep = make_endpoint()
+    local = _Reg("llama3", "llm", "local", "ollama")
+    mesh = _Reg("llama3", "llm", "http://10.0.0.5:8086", "mesh")
+    _add_registrations(ep, [mesh, local] if mesh_first else [local, mesh])
+
+    result = ep._build_api_model("llama3", ep.models["llama3"])  # pyright: ignore[reportPrivateUsage]
+
+    assert result.owned_by == "mixed"
+    assert [r.model_dump() for r in result.props.registrations] == [
+        {"owned_by": "ollama", "type": "llm", "origin": "local"},
+        {"owned_by": "mesh", "type": "llm", "origin": "mesh"},
+    ]
+
+
+@pytest.mark.parametrize("mesh_first", [True, False])
+def test_get_model_prefix_comes_from_local_registration_whatever_the_order(mesh_first: bool) -> None:
+    ep = make_endpoint()
+    local = _Reg("ocr", "custom", "local", "custom", prefix="ocr-local")
+    mesh = _Reg("ocr", "custom", "http://10.0.0.5:8086", "mesh", prefix="ocr-mesh")
+    _add_registrations(ep, [mesh, local] if mesh_first else [local, mesh])
+
+    result = ep.get_model_prefix(ep.sorted_registrations(ep.models["ocr"]))
+
+    assert result == "ocr-local"
+
+
+@pytest.mark.parametrize("second_first", [True, False])
+def test_get_model_prefix_of_registrations_differing_only_in_prefix_does_not_depend_on_order(second_first: bool) -> None:
+    ep = make_endpoint()
+    first = _Reg("ocr", "custom", "local", "custom", prefix="a")
+    second = _Reg("ocr", "custom", "local", "custom", prefix="b")
+    # Ids follow insertion order here, so the id tiebreak alone would make the result order-dependent.
+    _add_registrations(ep, [second, first] if second_first else [first, second])
+
+    result = ep.get_model_prefix(ep.sorted_registrations(ep.models["ocr"]))
+
+    assert result == "a"
+
+
+@pytest.mark.parametrize("b_first", [True, False])
+def test_mcp_transport_from_two_mesh_registrations_comes_from_smaller_origin(b_first: bool) -> None:
+    ep = make_endpoint()
+    a = _Reg("search", "mcp", "http://a:8086", "mesh", transport="streamable_http")
+    b = _Reg("search", "mcp", "http://b:8086", "mesh", transport="sse")
+    _add_registrations(ep, [b, a] if b_first else [a, b])
+
+    result = ep.get_model_transport(ep.sorted_registrations(ep.models["search"]))
+
+    assert result == "streamable_http"
+
+
+@pytest.mark.parametrize("second_first", [True, False])
+def test_mcp_transport_of_local_registrations_differing_only_in_transport_does_not_depend_on_order(second_first: bool) -> None:
+    ep = make_endpoint()
+    first = _Reg("search", "mcp", "local", "mcp", transport="sse")
+    second = _Reg("search", "mcp", "local", "mcp", transport="streamable_http")
+    _add_registrations(ep, [second, first] if second_first else [first, second])
+
+    result = ep.get_model_transport(ep.sorted_registrations(ep.models["search"]))
+
+    assert result == "sse"
+
+
+@pytest.mark.parametrize("second_first", [True, False])
+def test_mcp_tools_of_local_registrations_differing_only_in_tools_does_not_depend_on_order(second_first: bool) -> None:
+    ep = make_endpoint()
+    first = _Reg("search", "mcp", "local", "mcp", tools=("a-tool",))
+    second = _Reg("search", "mcp", "local", "mcp", tools=("b-tool",))
+    _add_registrations(ep, [second, first] if second_first else [first, second])
+
+    result = ep.get_model_tools(ep.sorted_registrations(ep.models["search"]))
+
+    assert [tool.name for tool in result] == ["a-tool"]
+
+
+@pytest.mark.parametrize("second_first", [True, False])
+def test_endpoints_of_registrations_differing_only_in_endpoints_keep_order(second_first: bool) -> None:
+    ep = make_endpoint()
+    first = _Reg("m", "llm", "local", "ollama", endpoints=("chat", "responses"))
+    second = _Reg("m", "llm", "local", "ollama", endpoints=("completions", "chat"))
+    _add_registrations(ep, [second, first] if second_first else [first, second])
+
+    result = ep.get_model_available_endpoints(ep.sorted_registrations(ep.models["m"]))
+
+    assert result == ["chat", "responses", "completions"]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(len(_MIXED_ALIAS_REGS)))))
+def test_build_api_model_does_not_depend_on_registration_order(order: tuple[int, ...]) -> None:
+    reference = make_endpoint()
+    _add_registrations(reference, _MIXED_ALIAS_REGS, alias="smart")
+    ep = make_endpoint()
+    _add_registrations(ep, [_MIXED_ALIAS_REGS[i] for i in order], alias="smart")
+
+    result = ep._build_api_model("smart", ep.models["smart"])  # pyright: ignore[reportPrivateUsage]
+
+    expected = reference._build_api_model("smart", reference.models["smart"])  # pyright: ignore[reportPrivateUsage]
+    # `created` is the wall-clock second each registration was added, so it can differ between the two builds.
+    assert result.model_dump(exclude={"created"}) == expected.model_dump(exclude={"created"})
+
+
+def test_get_models_sorts_each_models_registrations_once() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, _MIXED_ALIAS_REGS, alias="smart")
+
+    with patch.object(ep, "sorted_registrations", wraps=ep.sorted_registrations) as sorted_mock:
+        result = ep.get_models()
+
+    assert sorted_mock.call_count == len(result) == len(ep.models)
+
+
+def test_build_api_model_lists_every_registration_in_stable_order() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, _MIXED_ALIAS_REGS, alias="smart")
+
+    result = ep._build_api_model("smart", ep.models["smart"])  # pyright: ignore[reportPrivateUsage]
+
+    assert result.owned_by == "mixed"
+    assert result.props.type == "llm"
+    assert result.props.endpoints == ["chat", "responses", "completions"]
+    assert [r.model_dump() for r in result.props.registrations] == [
+        {"owned_by": "ollama", "type": "llm-v2", "origin": "local"},
+        {"owned_by": "openai", "type": "llm", "origin": "local"},
+        {"owned_by": "openai", "type": "llm", "origin": "local"},
+        {"owned_by": "mesh", "type": "llm", "origin": "mesh"},
+    ]
+
+
+def test_build_api_model_does_not_expose_mesh_peer_url() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, [_Reg("gemma", "llm", "http://10.0.0.5:8086", "mesh")])
+
+    result = ep._build_api_model("gemma", ep.models["gemma"])  # pyright: ignore[reportPrivateUsage]
+
+    assert [r.origin for r in result.props.registrations] == ["mesh"]
+    assert "10.0.0.5" not in result.model_dump_json()
+
+
+def test_get_models_single_registration_lists_it_under_registrations() -> None:
+    ep = make_endpoint()
+    _add_registrations(ep, [_Reg("llama3", "llm", "local", "ollama")])
+
+    (model,) = ep.get_models()
+
+    assert model.owned_by == "ollama"
+    assert [r.model_dump() for r in model.props.registrations] == [{"owned_by": "ollama", "type": "llm", "origin": "local"}]
 
 
 def test_get_models_lists_only_healthy_when_list_healthy_only() -> None:
