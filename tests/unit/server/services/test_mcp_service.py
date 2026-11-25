@@ -47,6 +47,7 @@ from server.services.mcp_service import (
     _SseState,  # pyright: ignore[reportPrivateUsage]
     _terminate_mcp_session,  # pyright: ignore[reportPrivateUsage]
 )
+from server.utils.exceptions import DockerPlatformMismatchError
 from server.utils.mcp_oauth import (
     AuthorizationServerMetadata,
     DcrResponse,
@@ -1020,6 +1021,40 @@ async def test_install_model_happy_path(svc: McpService, deps: dict[str, Any], t
     info = svc.get_instance_installed_info("default")
     assert model_id in info.models
     assert model_id in svc.models_downloaded
+
+
+@pytest.mark.asyncio
+async def test_install_model_platform_start_failure_with_ignored_warnings_propagates_and_rolls_back(
+    svc: McpService, deps: dict[str, Any], tmp_path: Path
+) -> None:
+    svc.instances_info["default"].installed = InstalledInfo(models={}, options=InstallServiceIn(spec={}))
+    model_id = "open-websearch"
+    image = "hub.simplito.com/deepfellow/open-websearch:v1.2.0"
+    mismatch = (
+        f"The docker image {image} is not compatible with the current system, platform mismatch, linux/arm64/v8 not in [linux/amd64]."
+    )
+    deps["docker_service"].get_image_warnings = AsyncMock(return_value=[mismatch])
+    deps["docker_service"].get_container_host.return_value = "172.20.0.2"
+    error = DockerPlatformMismatchError(f"{mismatch} Container open-websearch failed to start.")
+    deps["docker_service"].install_and_run_docker = AsyncMock(side_effect=error)
+
+    with (
+        patch.object(svc, "validate_docker_image_version_for_model", new=AsyncMock()),
+        patch.object(svc, "_download_image_or_set_progress", new=AsyncMock()),
+        patch.object(svc, "_rollback_failed_install_docker", new=AsyncMock()) as rollback,
+        patch.object(svc, "_get_working_dir", return_value=tmp_path),
+    ):
+        promise = await svc._install_model(  # pyright: ignore[reportPrivateUsage]
+            "default", model_id, InstallModelIn(ignore_warnings=True, spec={"image_version": "v1.2.0"})
+        )
+        with pytest.raises(DockerPlatformMismatchError) as exc_info:
+            await promise.wait()
+
+    assert exc_info.value is error
+    assert deps["docker_service"].install_and_run_docker.call_args.args[0].image == image
+    rollback.assert_awaited_once()
+    assert model_id not in svc.get_instance_installed_info("default").models
+    assert model_id not in svc.models_downloaded
 
 
 @pytest.mark.asyncio

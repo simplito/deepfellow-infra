@@ -3,6 +3,7 @@
 
 import asyncio
 import errno
+import json
 import signal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,6 +40,7 @@ from server.utils.core import (
     with_legacy_key_carried_over,
     with_legacy_key_migrated,
 )
+from server.utils.exceptions import DockerPlatformMismatchError
 
 
 @pytest.mark.asyncio
@@ -603,6 +605,24 @@ async def test_convert_promise_with_stream_error():
         chunks.append(chunk)
 
     assert any('"error"' in c for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_convert_promise_with_stream_platform_mismatch_finishes_with_the_short_message() -> None:
+    message = "The docker image img:1 cannot run on this host. Container web-search failed to start."
+
+    async def failing_work(_stream: Stream[StreamChunk]) -> BaseModel:
+        raise DockerPlatformMismatchError(message)
+
+    promise: PromiseWithProgress[BaseModel, StreamChunk] = PromiseWithProgress(func=failing_work)
+
+    response = await convert_promise_with_progress_to_fastapi_response(promise)
+
+    assert isinstance(response, StreamingResponse)
+    chunks = [chunk async for chunk in response.body_iterator]
+    last = chunks[-1]
+    assert isinstance(last, str)
+    assert json.loads(last.removeprefix("data: ")) == {"type": "finish", "status": "error", "details": message}
 
 
 @pytest.mark.asyncio

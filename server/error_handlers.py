@@ -11,7 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from server.utils.exceptions import AppError, OpenAIHTTPException
+from server.utils.exceptions import AppError, DockerPlatformMismatchError, OpenAIHTTPException
 from server.utils.failed_span import get_failed_span_context
 from server.utils.logger import logger
 from server.utils.security_headers import add_security_headers
@@ -69,6 +69,12 @@ async def handle_validation_error(_request: Request, exc: Exception) -> JSONResp
     return JSONResponse(status_code=400, content=body)
 
 
+async def handle_platform_mismatch(_request: Request, exc: Exception) -> JSONResponse:
+    """Translate a `DockerPlatformMismatchError` into an OpenAI-style 400 carrying its message."""
+    assert isinstance(exc, DockerPlatformMismatchError)
+    return JSONResponse(status_code=400, content=build_error_body(str(exc), "invalid_request_error"))
+
+
 def _endpoint_tags(request: Request) -> dict[str, str]:
     """Sentry tags naming the failed endpoint: the HTTP method and the matched route template, never the raw path.
 
@@ -120,4 +126,5 @@ def register_exception_handlers(app: FastAPI) -> None:
     """Register global exception handlers producing OpenAI-style error responses."""
     app.add_exception_handler(HTTPException, handle_http_exception)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
+    app.add_exception_handler(DockerPlatformMismatchError, handle_platform_mismatch)
     app.add_exception_handler(Exception, handle_unhandled_exception)

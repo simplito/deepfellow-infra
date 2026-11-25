@@ -3509,34 +3509,225 @@ async def test_ensure_compose_running_non_gpu_start_error_raises_app_error(docke
         await docker_service._ensure_compose_running(compose_file, options, is_running=False, has_difference=True, port=None)  # type: ignore[reportPrivateUsage]
 
 
-@pytest.mark.asyncio
-async def test_ensure_compose_running_start_error_on_platform_mismatch_raises_platform_mismatch_error(
-    docker_service: DockerService, tmp_path: Path
-) -> None:
-    options = _opts()
+_COMPOSE_START_OUTPUT = "Container web-search Creating\nContainer web-search Started\ncontainer web-search exited (255)"
+_EXEC_FORMAT_LOGS = "web-search  | exec /usr/local/bin/docker-entrypoint.sh: exec format error"
+_AMD64_ON_ARM64_MISMATCH = (
+    "The docker image hub/web-search:1 is not compatible with the current system, platform mismatch, linux/arm64/v8 not in [linux/amd64]."
+)
 
+
+@pytest.fixture
+def arm64_docker_service(docker_service: DockerService) -> DockerService:
+    docker_service.host_platform = "linux/arm64/v8"
+    return docker_service
+
+
+async def _fail_compose_start(
+    docker_service: DockerService, tmp_path: Path, platforms: list[str], logs: str, stdout: str = _COMPOSE_START_OUTPUT
+) -> AppError:
     with (
         patch.object(docker_service, "create_compose_file", new_callable=AsyncMock, return_value=11434),
-        patch.object(docker_service, "start_docker_compose", new_callable=AsyncMock, side_effect=DockerComposeStartError("out", "err")),
-        patch.object(docker_service, "get_image_platforms", new_callable=AsyncMock, return_value=["linux/arm64"]),
+        patch.object(docker_service, "start_docker_compose", new_callable=AsyncMock, side_effect=DockerComposeStartError(stdout, "")),
+        patch.object(docker_service, "get_docker_compose_logs", new_callable=AsyncMock, return_value=logs),
+        patch.object(docker_service, "get_image_platforms", new_callable=AsyncMock, return_value=platforms),
         patch.object(DockerService, "_platform_mismatch", _REAL_PLATFORM_MISMATCH),
-        pytest.raises(DockerPlatformMismatchError, match="platform mismatch"),
+        pytest.raises(AppError) as exc_info,
     ):
-        await docker_service._ensure_compose_running(tmp_path / "compose.yaml", options, is_running=False, has_difference=True, port=None)  # type: ignore[reportPrivateUsage]
+        await docker_service._ensure_compose_running(  # type: ignore[reportPrivateUsage]
+            tmp_path / "compose.yaml", _opts(name="web-search", image="hub/web-search:1"), is_running=False, has_difference=True, port=None
+        )
+    return exc_info.value
+
+
+async def _fail_compose_health(docker_service: DockerService, tmp_path: Path, platforms: list[str], logs: str) -> AppError:
+    with (
+        patch.object(docker_service, "is_docker_compose_healthy", new_callable=AsyncMock, return_value=False),
+        patch.object(docker_service, "get_docker_compose_logs", new_callable=AsyncMock, return_value=logs),
+        patch.object(docker_service, "get_image_platforms", new_callable=AsyncMock, return_value=platforms),
+        patch.object(DockerService, "_platform_mismatch", _REAL_PLATFORM_MISMATCH),
+        pytest.raises(AppError) as exc_info,
+    ):
+        await docker_service._assert_compose_healthy(  # type: ignore[reportPrivateUsage]
+            tmp_path / "compose.yaml", _opts(name="web-search", image="hub/web-search:1"), start_output=None
+        )
+    return exc_info.value
+
+
+@pytest.mark.asyncio
+async def test_ensure_compose_running_start_error_on_platform_mismatch_raises_platform_mismatch_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/amd64"], _EXEC_FORMAT_LOGS)
+
+    assert isinstance(error, DockerPlatformMismatchError)
+    assert str(error) == f"{_AMD64_ON_ARM64_MISMATCH} Container web-search failed to start."
 
 
 @pytest.mark.asyncio
 async def test_assert_compose_healthy_on_platform_mismatch_raises_platform_mismatch_error(
-    docker_service: DockerService, tmp_path: Path
+    arm64_docker_service: DockerService, tmp_path: Path
 ) -> None:
-    with (
-        patch.object(docker_service, "is_docker_compose_healthy", new_callable=AsyncMock, return_value=False),
-        patch.object(docker_service, "get_docker_compose_logs", new_callable=AsyncMock, return_value="exec format error"),
-        patch.object(docker_service, "get_image_platforms", new_callable=AsyncMock, return_value=["linux/arm64"]),
-        patch.object(DockerService, "_platform_mismatch", _REAL_PLATFORM_MISMATCH),
-        pytest.raises(DockerPlatformMismatchError, match="failed to become healthy"),
-    ):
-        await docker_service._assert_compose_healthy(tmp_path / "compose.yaml", _opts(), start_output=None)  # type: ignore[reportPrivateUsage]
+    error = await _fail_compose_health(arm64_docker_service, tmp_path, ["linux/amd64"], _EXEC_FORMAT_LOGS)
+
+    assert isinstance(error, DockerPlatformMismatchError)
+    assert str(error) == f"{_AMD64_ON_ARM64_MISMATCH} Container web-search failed to become healthy."
+
+
+@pytest.mark.asyncio
+async def test_ensure_compose_running_exec_format_error_with_matching_platforms_raises_platform_mismatch_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/arm64/v8"], _EXEC_FORMAT_LOGS)
+
+    assert isinstance(error, DockerPlatformMismatchError)
+    assert str(error) == (
+        "The docker image hub/web-search:1 cannot run on this host: its binaries are not built for linux/arm64/v8 "
+        "(exec format error). Container web-search failed to start."
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_compose_running_exec_format_error_in_compose_output_raises_platform_mismatch_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_start(
+        arm64_docker_service, tmp_path, ["linux/arm64/v8"], "", stdout="EXEC /usr/bin/python3: EXEC FORMAT ERROR"
+    )
+
+    assert isinstance(error, DockerPlatformMismatchError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "logs",
+    [
+        "web-search  | exec /usr/bin/tini: exec format error",
+        "web-search  | standard_init_linux.go:228: exec user process caused: exec format error",
+    ],
+)
+async def test_ensure_compose_running_runtime_exec_format_line_raises_platform_mismatch_error(
+    arm64_docker_service: DockerService, tmp_path: Path, logs: str
+) -> None:
+    error = await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/arm64/v8"], logs)
+
+    assert isinstance(error, DockerPlatformMismatchError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "logs",
+    [
+        "web-search  | OSError: [Errno 8] Exec format error: '/opt/helper'",
+        "web-search  | fork/exec /opt/helper: exec format error",
+        "web-search  | /bin/sh: /opt/helper: cannot execute binary file: Exec format error",
+    ],
+)
+async def test_ensure_compose_running_exec_format_error_from_a_process_in_the_container_raises_plain_app_error(
+    arm64_docker_service: DockerService, tmp_path: Path, logs: str
+) -> None:
+    error = await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/arm64/v8"], logs)
+
+    assert type(error) is AppError
+
+
+@pytest.mark.asyncio
+async def test_assert_compose_healthy_exec_format_error_from_a_process_keeps_vllm_retry_hint_in_message(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    logs = (
+        "vllm  | WARNING OSError: [Errno 8] Exec format error: '/opt/helper'\n"
+        "vllm  | ValueError: larger than the available KV cache memory. Based on the available memory, "
+        "the estimated maximum model length is 110256."
+    )
+
+    error = await _fail_compose_health(arm64_docker_service, tmp_path, ["linux/arm64/v8"], logs)
+
+    assert type(error) is AppError
+    assert "the estimated maximum model length is 110256" in str(error)
+
+
+@pytest.mark.asyncio
+async def test_assert_compose_healthy_exec_format_error_with_matching_platforms_raises_platform_mismatch_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_health(arm64_docker_service, tmp_path, ["linux/arm64/v8"], _EXEC_FORMAT_LOGS)
+
+    assert isinstance(error, DockerPlatformMismatchError)
+    assert "hub/web-search:1" in str(error)
+    assert "linux/arm64/v8" in str(error)
+    assert str(error).endswith("Container web-search failed to become healthy.")
+
+
+@pytest.mark.asyncio
+async def test_ensure_compose_running_unrelated_failure_with_matching_platforms_raises_plain_app_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/arm64/v8"], "web-search  | Error: port in use")
+
+    assert type(error) is AppError
+    assert str(error).startswith("Failed to start web-search:")
+
+
+@pytest.mark.asyncio
+async def test_assert_compose_healthy_unrelated_failure_with_matching_platforms_raises_plain_app_error(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    error = await _fail_compose_health(arm64_docker_service, tmp_path, ["linux/arm64/v8"], "web-search  | Error: port in use")
+
+    assert type(error) is AppError
+    assert str(error).startswith("Container web-search failed to become healthy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platforms", [["linux/amd64"], ["linux/arm64/v8"]])
+async def test_ensure_compose_running_platform_failure_keeps_compose_output_out_of_message_but_logs_it(
+    arm64_docker_service: DockerService, tmp_path: Path, platforms: list[str]
+) -> None:
+    with patch("server.docker.logger") as mock_logger:
+        error = await _fail_compose_start(arm64_docker_service, tmp_path, platforms, _EXEC_FORMAT_LOGS)
+
+    assert "Container web-search Creating" not in str(error)
+    assert _EXEC_FORMAT_LOGS not in str(error)
+    mock_logger.exception.assert_not_called()
+    logged = mock_logger.error.call_args.args
+    assert logged[1] == "web-search"
+    assert _COMPOSE_START_OUTPUT in logged[2]
+    assert _EXEC_FORMAT_LOGS in logged[2]
+
+
+@pytest.mark.asyncio
+async def test_ensure_compose_running_platform_failure_logs_output_even_without_compose_logs(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    with patch("server.docker.logger") as mock_logger:
+        await _fail_compose_start(arm64_docker_service, tmp_path, ["linux/amd64"], "")
+
+    assert _COMPOSE_START_OUTPUT in mock_logger.error.call_args.args[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platforms", [["linux/amd64"], ["linux/arm64/v8"]])
+async def test_assert_compose_healthy_platform_failure_keeps_compose_output_out_of_message_but_logs_it(
+    arm64_docker_service: DockerService, tmp_path: Path, platforms: list[str]
+) -> None:
+    with patch("server.docker.logger") as mock_logger:
+        error = await _fail_compose_health(arm64_docker_service, tmp_path, platforms, _EXEC_FORMAT_LOGS)
+
+    assert _EXEC_FORMAT_LOGS not in str(error)
+    logged = mock_logger.error.call_args.args
+    assert logged[1] == "web-search"
+    assert _EXEC_FORMAT_LOGS in logged[2]
+
+
+@pytest.mark.asyncio
+async def test_assert_compose_healthy_known_mismatch_logs_output_even_without_compose_logs(
+    arm64_docker_service: DockerService, tmp_path: Path
+) -> None:
+    with patch("server.docker.logger") as mock_logger:
+        error = await _fail_compose_health(arm64_docker_service, tmp_path, ["linux/amd64"], "")
+
+    assert isinstance(error, DockerPlatformMismatchError)
+    mock_logger.error.assert_called_once()
 
 
 @pytest.mark.asyncio
