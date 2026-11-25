@@ -6,6 +6,7 @@
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 from fastapi import HTTPException
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -198,3 +199,26 @@ async def test_download_cleans_temp_on_error(downloader: AdapterRegistryDownload
 )
 def test_check_url_always_false(downloader: AdapterRegistryDownloader, url: str) -> None:
     assert downloader.check_url(url) is False
+
+
+@pytest.mark.asyncio
+async def test_download_interrupted_raises_502_and_removes_partial_file(downloader: AdapterRegistryDownloader, tmp_path: Path) -> None:
+    """A connection cut mid-download answers 502 without the URL and leaves no partial file behind."""
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    temp_dir = tmp_path / "temp"
+
+    async def cut_download(url: str, file_path: Path, headers: dict[str, str]):
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(b"partial")
+        raise aiohttp.ClientPayloadError("Response payload is not completed")
+        yield  # make it an async generator
+
+    with patch("server.utils.model_downloader.download_file", side_effect=cut_download), pytest.raises(HTTPException) as exc_info:
+        async for _ in downloader.download("http://registry.local:5000/pirate-llama/adapter.gguf", model_dir, temp_dir):
+            pass
+
+    assert exc_info.value.status_code == 502
+    assert "registry.local" not in str(exc_info.value.detail)
+    assert list(temp_dir.iterdir()) == []
+    assert list(model_dir.iterdir()) == []

@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - A container that fails to start because its image is not built for the host platform returns a readable `400` instead of `500`.
 - A wrong, private or gated model id in rerank and speaches returns an error naming the model instead of `500`.
+- A model download cut by the host (connection reset) returns `502` with "Download was interrupted. Try again." instead of `500`.
 - Install option `container_internet_access` cuts service and model containers off from the internet.
 - `container_internet_access` false needs `DF_DOCKER_SUBNET`.
 - Ollama without container internet access downloads models through Infra (it replaces the `mode` option).

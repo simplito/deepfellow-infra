@@ -8,6 +8,7 @@ import signal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from aiohttp import ClientTimeout
 from aiohttp.streams import EMPTY_PAYLOAD
@@ -285,6 +286,43 @@ async def test_ensure_model_downloaded_no_space_raises_507(tmp_path: Path):
             pass
 
     assert exc_info.value.status_code == 507
+
+
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientPayloadError("Response payload is not completed"), aiohttp.ClientConnectionResetError("reset")]
+)
+@pytest.mark.asyncio
+async def test_ensure_model_downloaded_interrupted_raises_502(tmp_path: Path, error: Exception):
+    temp_dir = tmp_path / "tmp"
+
+    async def fake_download(url: str, path: Path, headers: dict[str, str]):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"partial")
+        raise error
+        yield  # make it an async generator
+
+    with patch("server.utils.core.download_file", side_effect=fake_download), pytest.raises(HTTPException) as exc_info:
+        async for _ in Utils.ensure_model_downloaded("https://example.com/big.bin", model_dir=tmp_path, temp_dir=temp_dir):
+            pass
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.detail == "Download was interrupted. Try again."
+    assert "example.com" not in str(exc_info.value.detail)
+    assert list(temp_dir.iterdir()) == []
+    assert not (tmp_path / "big.bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_ensure_model_downloaded_server_timeout_still_raises_504(tmp_path: Path):
+    async def fake_download(url: str, path: Path, headers: dict[str, str]):
+        raise aiohttp.ServerTimeoutError("timed out")
+        yield  # make it an async generator
+
+    with patch("server.utils.core.download_file", side_effect=fake_download), pytest.raises(HTTPException) as exc_info:
+        async for _ in Utils.ensure_model_downloaded("https://example.com/slow.bin", model_dir=tmp_path, temp_dir=tmp_path / "tmp"):
+            pass
+
+    assert exc_info.value.status_code == 504
 
 
 @pytest.mark.parametrize(

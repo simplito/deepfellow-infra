@@ -212,10 +212,8 @@ class Utils:
                     msg = f"Exception while downloading {model_url} to {temp_path}"
                     logger.exception(msg)
                     temp_path.unlink(missing_ok=True)
-                    if isinstance(e, TimeoutError):
-                        raise HTTPException(504, "Download timed out") from e
-                    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
-                        raise HTTPException(507, "Not enough disk space to download model") from e
+                    if (http_error := download_error_to_http(e)) is not None:
+                        raise http_error from e
                     raise
 
                 # Validate the downloaded file
@@ -250,6 +248,20 @@ class Utils:
 class FetchResult(BaseModel):
     status_code: int
     data: str
+
+
+def download_error_to_http(e: BaseException) -> HTTPException | None:
+    """Map a failed download to its HTTP answer: 504 timeout, 507 full disk, 502 connection cut by the host; None for anything else.
+
+    The message carries no URL or paths: those stay in the server log.
+    """
+    if isinstance(e, TimeoutError):  # Checked first: aiohttp's ServerTimeoutError is also a ClientConnectionError.
+        return HTTPException(504, "Download timed out")
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+        return HTTPException(507, "Not enough disk space to download model")
+    if isinstance(e, aiohttp.ClientConnectionError | aiohttp.ClientPayloadError):
+        return HTTPException(502, "Download was interrupted. Try again.")
+    return None
 
 
 async def download_file(url: str, file_path: Path, headers: dict[str, str]) -> AsyncGenerator[DownloadPacket]:
