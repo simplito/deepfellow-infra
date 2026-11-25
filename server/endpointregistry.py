@@ -31,6 +31,7 @@ from server.models.api import (
     LLM_CALLBACK_MAP,
     ApiModel,
     ApiModelProps,
+    ApiModelRegistration,
     ApiModels,
     ChatCompletionRequest,
     CompletionLegacyRequest,
@@ -82,6 +83,9 @@ and `_capacity_pair_from_state` convert at that boundary."""
 
 ROUTE_HEADER = "X-DF-Route"
 """Names the registration id a `/custom` request was or must be routed to."""
+
+MIXED_OWNED_BY = "mixed"
+"""`owned_by` that `/v1/models` reports for a name whose registrations have different owners (services, or this node and a mesh peer)."""
 
 _ALL_SATURATED_WARNING_INTERVAL_SECONDS = 60.0  # avoid flooding logs while a model stays saturated under peak load
 
@@ -362,21 +366,56 @@ class Endpoint[T]:
         """Return True only if every registration is private (a mixed local/cloud alias can reach the cloud)."""
         return all(item.props.private for item in model.values())
 
+    @staticmethod
+    def sorted_registrations(model: dict[RegistrationId, RegisteredModel[T]]) -> list[RegisteredModel[T]]:
+        """Return a model's registrations in a stable order that does not depend on registration order.
+
+        Registration order follows whichever service or mesh peer came up first, so it changes between
+        restarts; `/v1/models` must not. Local registrations come before mesh ones, then the order follows
+        fields that survive a restart. The registration id (a fresh uuid for most services) is only the last
+        tiebreak, between registrations equal in every key above; the other reported fields are aggregated in
+        an order-independent way (e.g. min, max, all, any, sum, sorted sets), so it cannot change the output.
+        """
+        return sorted(
+            model.values(),
+            key=lambda item: (
+                item.origin != "local",
+                item.owned_by,
+                item.type,
+                item.origin,
+                item.props.prefix or "",
+                item.props.transport or "",
+                json.dumps([tool.model_dump() for tool in item.props.tools], sort_keys=True),
+                item.props.endpoints,
+                item.id,
+            ),
+        )
+
     def get_model_type(self, model: dict[RegistrationId, RegisteredModel[T]]) -> str:
-        """Return unique model types."""
-        return next(iter({item.type for item in model.values()}))
+        """Return the model type; for differing types the lexicographically smallest one, not a merged one.
+
+        Only the chat registry mixes types, all sharing the base type `llm`, so `llm` wins over any
+        `llm-<suffixes>`; two partial types (e.g. `llm-v2`, `llm-v3`) report the smaller string. `endpoints`
+        reports the union of every registration's endpoints.
+        """
+        return min(item.type for item in model.values())
 
     def get_model_created(self, model: dict[RegistrationId, RegisteredModel[T]]) -> int:
         """Return the earliest registration timestamp for a model."""
         return min(item.created for item in model.values())
 
     def get_model_owned_by(self, model: dict[RegistrationId, RegisteredModel[T]]) -> str:
-        """Return the owning service type for a model."""
-        return next(iter(model.values())).owned_by
+        """Return the `owned_by` every registration shares, or `MIXED_OWNED_BY` when they differ.
 
-    def get_model_available_endpoints(self, model: dict[RegistrationId, RegisteredModel[T]]) -> list[str]:
-        """Get model available endpoints."""
-        return list(dict.fromkeys(endpoint for item in model.values() for endpoint in item.props.endpoints))
+        Mesh registrations carry `mesh`/`mesh-ancestor`, not the peer's service, so a model served both
+        here and by a mesh peer reports `mixed` too.
+        """
+        owners = {item.owned_by for item in model.values()}
+        return owners.pop() if len(owners) == 1 else MIXED_OWNED_BY
+
+    def get_model_available_endpoints(self, registrations: list[RegisteredModel[T]]) -> list[str]:
+        """Get the endpoints of every registration, deduplicated, in `sorted_registrations` order."""
+        return list(dict.fromkeys(endpoint for item in registrations for endpoint in item.props.endpoints))
 
     def get_model_context_window(self, model: dict[RegistrationId, RegisteredModel[T]]) -> int | None:
         """Get model context window, or None when no registration declares one."""
@@ -392,23 +431,23 @@ class Endpoint[T]:
         """
         return max((window for item in model.values() if (window := item.props.max_context_window) is not None), default=None)
 
-    def get_model_prefix(self, model: dict[RegistrationId, RegisteredModel[T]]) -> str | None:
-        """Get model prefix."""
-        for item in model.values():
+    def get_model_prefix(self, registrations: list[RegisteredModel[T]]) -> str | None:
+        """Get the model prefix from the first registration in `sorted_registrations` order that has one."""
+        for item in registrations:
             if item.props.prefix:
                 return item.props.prefix
         return None
 
-    def get_model_transport(self, model: dict[RegistrationId, RegisteredModel[T]]) -> str | None:
-        """Get model transport."""
-        for item in model.values():
+    def get_model_transport(self, registrations: list[RegisteredModel[T]]) -> str | None:
+        """Get the model transport from the first registration in `sorted_registrations` order that has one."""
+        for item in registrations:
             if item.props.transport:
                 return item.props.transport
         return None
 
-    def get_model_tools(self, model: dict[RegistrationId, RegisteredModel[T]]) -> list[McpToolInfo]:
-        """Get model tools from first registration that has them."""
-        for item in model.values():
+    def get_model_tools(self, registrations: list[RegisteredModel[T]]) -> list[McpToolInfo]:
+        """Get the model tools from the first registration in `sorted_registrations` order that has them."""
+        for item in registrations:
             if item.props.tools:
                 return item.props.tools
         return []
@@ -439,6 +478,13 @@ class Endpoint[T]:
         """Names of the models registered under `model_id` as their alias."""
         return sorted({item.name for item in model.values() if item.alias == model_id})
 
+    def get_model_registrations(self, registrations: list[RegisteredModel[T]]) -> list[ApiModelRegistration]:
+        """Describe every registration behind a name, in `sorted_registrations` order; mesh peer URLs become `mesh`."""
+        return [
+            ApiModelRegistration(owned_by=item.owned_by, type=item.type, origin="local" if item.origin == "local" else "mesh")
+            for item in registrations
+        ]
+
     @staticmethod
     def _aggregate_capacity(model: dict[RegistrationId, RegisteredModel[T]]) -> int | None:
         """Sum finite capacities across registrations; `None` if any registration is unbounded or unknown."""
@@ -451,6 +497,7 @@ class Endpoint[T]:
 
     def _build_api_model(self, model_id: ModelId, model: dict[RegistrationId, RegisteredModel[T]]) -> ApiModel:
         """Build an ApiModel from a model's registrations."""
+        ordered = self.sorted_registrations(model)
         return ApiModel(
             id=model_id,
             object="model",
@@ -459,15 +506,16 @@ class Endpoint[T]:
             props=ApiModelProps(
                 private=self.is_model_private(model),
                 type=self.get_model_type(model),
-                endpoints=self.get_model_available_endpoints(model),
+                endpoints=self.get_model_available_endpoints(ordered),
                 context_window=self.get_model_context_window(model),
                 max_context_window=self.get_max_context_window(model),
-                prefix=self.get_model_prefix(model),
-                transport=self.get_model_transport(model),
-                tools=self.get_model_tools(model),
+                prefix=self.get_model_prefix(ordered),
+                transport=self.get_model_transport(ordered),
+                tools=self.get_model_tools(ordered),
                 supports_vision=self.get_model_supports_vision(model),
                 supports_audio=self.get_model_supports_audio(model),
                 alias_of=self.get_model_alias_of(model_id, model),
+                registrations=self.get_model_registrations(ordered),
             ),
             usage=sum(item.usage for item in model.values()),
             capacity=self._aggregate_capacity(model),
@@ -865,7 +913,7 @@ class EndpointRegistry:
     def llm_endpoint_not_supported(self, model_id: ModelId) -> HTTPException:
         """Error for a model none of whose registrations serves the called LLM endpoint, listing the ones it serves as `/v1/models` does."""
         found = [
-            reg.get_model_available_endpoints(registrations)
+            reg.get_model_available_endpoints(reg.sorted_registrations(registrations))
             for reg in self.model_registries
             if (registrations := reg.get_listed_model(model_id))
         ]
