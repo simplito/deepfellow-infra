@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, NoReturn, NotRequired, TypedDict, cast
 
 import yaml
 from aiodocker import Docker, DockerError
@@ -145,6 +145,8 @@ def _diagnose_gpu_error(text: str) -> str | None:
 # misclassified as a name conflict and routed into orphan-adoption.
 _CONTAINER_NAME_CONFLICT_RE = re.compile(r"container name .*is already in use", re.IGNORECASE)
 
+_EXEC_FORMAT_ERROR_RE = re.compile(r"(?<!/)exec (?:\S+|user process caused): exec format error", re.IGNORECASE)
+
 # A DNS label's limit - with docker_subnet a suffixed container name is the hostname DF Infra connects to (get_container_host).
 _MAX_HOSTNAME_LENGTH = 63
 
@@ -211,9 +213,18 @@ def normalize_docker_platform(platform_str: str) -> str:
     return f"{os_part}/{arch_normalized}/{variant_normalized}" if variant_normalized else f"{os_part}/{arch_normalized}"
 
 
-def _failure_error(msg: str, mismatch: str | None) -> AppError:
-    """Build the error for a failed start, a `DockerPlatformMismatchError` when the image doesn't fit the host."""
-    return DockerPlatformMismatchError(f"{msg}\n{mismatch}") if mismatch else AppError(msg)
+def _platform_start_error(
+    options: "DockerOptions", host_platform: str, mismatch: str | None, output: str, failure: str
+) -> DockerPlatformMismatchError | None:
+    """Build the short error for a container that failed because its image is not built for the host, or None."""
+    if mismatch:
+        return DockerPlatformMismatchError(f"{mismatch} Container {options.name} {failure}.")
+    if _EXEC_FORMAT_ERROR_RE.search(output):
+        return DockerPlatformMismatchError(
+            f"The docker image {options.image} cannot run on this host: its binaries are not built for {host_platform} "
+            f"(exec format error). Container {options.name} {failure}."
+        )
+    return None
 
 
 def _strip_tag_keep_digest(image: str) -> str:
@@ -1556,7 +1567,6 @@ class DockerService:
         _adopt_on_name_conflict_or_raise. If adoption returns a different port than the one this call
         was about to start with, that unused port is released back to the pool.
         """
-        uses_gpu = bool(options.hardware)
         start_output: CommandResult2 | None = None
         wrote_compose_file = False
         try:
@@ -1582,22 +1592,29 @@ class DockerService:
             if _is_container_name_conflict(exc_output):
                 adopted_port = await self._adopt_on_name_conflict_or_raise(compose_path, options, wrote_compose_file, port)
                 return None, adopted_port, True
-            logs = ""
-            with suppress(Exception):
-                logs = await self.get_docker_compose_logs(compose_path)
-            mismatch = await self._platform_mismatch(options.image)
-            combined = "\n".join(filter(None, [exc_output, logs]))
-            if uses_gpu:
-                gpu_msg = _diagnose_gpu_error(combined)
-                if gpu_msg:
-                    raise AppError(gpu_msg) from None
-            if logs:
-                log = logger.error if mismatch else logger.exception
-                log("Failed to start %s — full compose logs:\n%s", options.name, _bounded_for_logging(combined))
-            short = "\n".join(filter(None, [exc_output, _extract_error_excerpt(logs)]))
-            msg = f"Failed to start {options.name}: {short or 'unknown error, see server logs for details'}"
-            raise _failure_error(msg, mismatch) from None
+            await self._raise_compose_start_failure(compose_path, options, exc_output)
         return start_output, port, False
+
+    async def _raise_compose_start_failure(self, compose_path: Path, options: DockerOptions, exc_output: str) -> NoReturn:
+        """Raise the error for a failed `docker compose up` that is not a container name conflict."""
+        logs = ""
+        with suppress(Exception):
+            logs = await self.get_docker_compose_logs(compose_path)
+        mismatch = await self._platform_mismatch(options.image)
+        combined = "\n".join(filter(None, [exc_output, logs]))
+        if options.hardware:
+            gpu_msg = _diagnose_gpu_error(combined)
+            if gpu_msg:
+                raise AppError(gpu_msg) from None
+        platform_error = _platform_start_error(options, self.host_platform, mismatch, combined, "failed to start")
+        if logs or platform_error:
+            log = logger.error if platform_error else logger.exception
+            log("Failed to start %s — full compose logs:\n%s", options.name, _bounded_for_logging(combined))
+        if platform_error:
+            raise platform_error from None
+        short = "\n".join(filter(None, [exc_output, _extract_error_excerpt(logs)]))
+        msg = f"Failed to start {options.name}: {short or 'unknown error, see server logs for details'}"
+        raise AppError(msg) from None
 
     async def _assert_compose_healthy(self, compose_path: Path, options: DockerOptions, start_output: CommandResult2 | None) -> None:
         """Raise AppError if the container is not healthy after starting."""
@@ -1621,8 +1638,12 @@ class DockerService:
             gpu_msg = _diagnose_gpu_error(combined)
             if gpu_msg:
                 raise AppError(gpu_msg)
-        if logs:
+        mismatch = await self._platform_mismatch(options.image)
+        platform_error = _platform_start_error(options, self.host_platform, mismatch, combined, "failed to become healthy")
+        if logs or platform_error:
             logger.error("Container %s failed to become healthy — full compose logs:\n%s", options.name, _bounded_for_logging(combined))
+        if platform_error:
+            raise platform_error
         short = "\n".join(
             filter(
                 None,
@@ -1636,7 +1657,7 @@ class DockerService:
         msg = f"Container {options.name} failed to become healthy"
         if short:
             msg = f"{msg}:\n{short}"
-        raise _failure_error(msg, await self._platform_mismatch(options.image))
+        raise AppError(msg)
 
     async def install_and_run_docker(self, options: DockerOptions) -> tuple[int, bool, bool]:
         """Run docker compose and return (port, whether the container was (re)started, whether it was adopted).

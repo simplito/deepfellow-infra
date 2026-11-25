@@ -24,7 +24,7 @@ from server.error_handlers import (
     register_exception_handlers,
 )
 from server.utils.core import PromiseWithProgress, Stream, StreamChunk
-from server.utils.exceptions import AppError, OpenAIHTTPException
+from server.utils.exceptions import AppError, DockerPlatformMismatchError, OpenAIHTTPException
 from server.utils.failed_span import remember_failed_span
 from server.utils.security_headers import CACHE_CONTROL, CONTENT_SECURITY_POLICY
 from server.utils.sentry import mark_reported
@@ -106,6 +106,16 @@ async def _app_error() -> None:
     raise AppError("Container vllm-qwen failed to become healthy:\nOSError: libnvrtc.so.13: cannot open shared object file\n")
 
 
+PLATFORM_MISMATCH = (
+    "The docker image img:1 is not compatible with the current system, platform mismatch, linux/arm64/v8 not in [linux/amd64]. "
+    "Container web-search failed to start."
+)
+
+
+async def _platform_mismatch() -> None:
+    raise DockerPlatformMismatchError(PLATFORM_MISMATCH)
+
+
 async def _failing_install(_progress: Stream[StreamChunk]) -> BaseModel:
     raise AppError("Failed to start vllm-qwen: unhealthy")
 
@@ -153,6 +163,7 @@ def app() -> FastAPI:
     app.add_api_route("/model-not-found", _model_not_found, methods=["GET"])
     app.add_api_route("/model-param", _model_param, methods=["GET"])
     app.add_api_route("/app-error", _app_error, methods=["GET"])
+    app.add_api_route("/platform-mismatch", _platform_mismatch, methods=["GET"])
     app.add_api_route("/promise-install", _promise_install, methods=["POST"])
     app.add_api_route("/validated", _validated, methods=["POST"])
     app.add_api_route("/stream", _stream, methods=["GET"])
@@ -195,6 +206,21 @@ def test_handle_unhandled_exception_shows_the_app_error_message_with_error_id(cl
         "param": None,
         "code": None,
     }
+
+
+def test_handle_platform_mismatch_returns_openai_400_with_the_message(client: TestClient) -> None:
+    resp = client.get("/platform-mismatch")
+
+    assert resp.status_code == 400
+    assert "X-Error-Id" not in resp.headers
+    assert resp.json() == {"error": {"message": PLATFORM_MISMATCH, "type": "invalid_request_error", "param": None, "code": None}}
+
+
+@mock.patch("server.error_handlers.capture_exception")
+def test_handle_platform_mismatch_is_not_reported_to_sentry(mock_capture_exception: mock.MagicMock, client: TestClient) -> None:
+    client.get("/platform-mismatch")
+
+    assert mock_capture_exception.call_count == 0
 
 
 def test_non_streamed_promise_failure_shows_the_app_error_message(client: TestClient):
