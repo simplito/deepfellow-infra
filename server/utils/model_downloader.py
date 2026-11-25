@@ -29,6 +29,7 @@ from server.utils.core import (
     StreamChunkProgress,
     SuccessDownloadPacket,
     Utils,
+    download_error_to_http,
     download_file,
 )
 from server.utils.loading import Progress
@@ -597,9 +598,12 @@ class AdapterRegistryDownloader(BaseDownloader):
             if temp_path.exists():
                 temp_path.unlink()
             self._raise_http_error(e)
-        except Exception:
+        except Exception as e:
             if temp_path.exists():
                 temp_path.unlink()
+            if (http_error := download_error_to_http(e)) is not None:
+                logger.exception(f"Exception while downloading {url}")
+                raise http_error from e
             raise
 
         if not temp_path.exists() or temp_path.stat().st_size == 0:
