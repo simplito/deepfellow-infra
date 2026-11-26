@@ -184,6 +184,8 @@ class Utils:
         temp_dir: Path,
         filename: str | None = None,
         headers: dict[str, str] | None = None,
+        *,
+        expected_size: int | None = None,
     ) -> AsyncGenerator[DownloadPacket]:
         """Download model if it's a URL, return (local_path, filename)."""
         if headers is None:
@@ -220,9 +222,14 @@ class Utils:
                 if not temp_path.exists():
                     raise RuntimeError("Downloaded file is missing", temp_path)
 
-                if temp_path.stat().st_size == 0:
+                downloaded_size = temp_path.stat().st_size
+                if expected_size is None and downloaded_size == 0:
                     temp_path.unlink()
                     raise RuntimeError("Downloaded file is empty", temp_path)
+
+                if expected_size is not None and downloaded_size != expected_size:
+                    temp_path.unlink()
+                    raise RuntimeError("Downloaded file size does not match the listed size", temp_path, expected_size, downloaded_size)
 
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_path.rename(local_path)

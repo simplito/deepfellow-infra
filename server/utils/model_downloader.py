@@ -341,7 +341,9 @@ class HuggingFaceRepoWithBlobsDownloader(BDownloader):
         for file in files:
             whole_url = f"https://huggingface.co/{model_id}/resolve/main/{file['path']}"
             try:
-                async for packet in Utils.ensure_model_downloaded(whole_url, blobs_dir, self.temp_dir, file["oid"], self.headers):
+                async for packet in Utils.ensure_model_downloaded(
+                    whole_url, blobs_dir, self.temp_dir, file["oid"], self.headers, expected_size=file["size"]
+                ):
                     yield packet
                 symlink_path = snapshot_dir / file["path"]
                 if not Path(os.path.normpath(symlink_path)).is_relative_to(snapshot_dir):
@@ -406,35 +408,36 @@ class HuggingFaceRepoDownloader(BaseDownloader):
         return not url.startswith("http") or (bool(re.search(self.huggingface_url_pattern, url)))
 
     @staticmethod
-    async def get_filenames(model_id: str, revision: str | None = None, headers: dict[str, str] | None = None) -> tuple[list[str], int]:
-        """Get filenames from repository.
+    async def get_files(model_id: str, revision: str | None = None, headers: dict[str, str] | None = None) -> list[MyFileInfo]:
+        """Get files with their sizes from repository.
 
         `headers` carries the HuggingFace token: HF answers an anonymous request for a private repo with 401.
         """
-        filenames: list[str] = []
         url = f"https://huggingface.co/api/models/{model_id}/tree/{quote(revision, safe='') if revision else 'main'}"
         if headers is None:
             headers = {}
 
         data: list[dict[str, Any]] = []
-        size = 0
-        filenames = []
         async with ClientSession() as session, session.get(url, headers=headers) as response:
             if response.status != 200:
                 body = await response.text()
                 msg = f"Cannot download file from {url}, get status code {response.status}, {body}"
                 raise HttpClientError(message=msg, status_code=response.status, headers=response.headers, body=body)
             data = await response.json()
-        for item in data:
-            # If we find repo with folder we should add support for it.
-            if item.get("type") == "file" and (filename := item.get("path")):
-                filenames.append(filename)
-                size += int(item.get("size", 0))
-
-        return filenames, size
+        # If we find repo with folder we should add support for it.
+        return [
+            {"oid": item["oid"], "size": int(item["size"]), "path": item["path"]}
+            for item in data
+            if item.get("type") == "file" and item.get("path")
+        ]
 
     async def download(
-        self, url: str, model_dir: Path, temp_dir: Path, filename: str | None = None, revision: str | None = None
+        self,
+        url: str,
+        model_dir: Path,
+        temp_dir: Path,
+        filename: str | None = None,  # noqa: ARG002
+        revision: str | None = None,
     ) -> AsyncGenerator[DownloadPacket]:
         """Download model."""
         url_parsed = urlparse(url)
@@ -445,7 +448,7 @@ class HuggingFaceRepoDownloader(BaseDownloader):
                 model_id = match.group(1)
 
         try:
-            filenames, size = await self.get_filenames(model_id, revision, headers=self.headers)
+            files = await self.get_files(model_id, revision, headers=self.headers)
         except HttpClientError as e:
             if e.status_code == 401 or (e.status_code == 404 and e.headers.get("X-Error-Code") == "RepoNotFound"):
                 # HF hides whether a repo exists from a caller without access: 401 (no or invalid token) and
@@ -453,11 +456,13 @@ class HuggingFaceRepoDownloader(BaseDownloader):
                 error = HfRepoAccessError(model_id, revision, HfErrorKind.NO_ACCESS, authenticated=bool(self.headers))
                 raise HTTPException(404, str(error)) from e
             self._raise_http_error(e, f"https://huggingface.co/{model_id}")
-        yield PreDownloadPacket(size)
-        for filename in filenames:
-            whole_url = f"https://huggingface.co/{model_id}/resolve/{quote(revision, safe='') if revision else 'main'}/{filename}"
+        yield PreDownloadPacket(sum(file["size"] for file in files))
+        for file in files:
+            whole_url = f"https://huggingface.co/{model_id}/resolve/{quote(revision, safe='') if revision else 'main'}/{file['path']}"
             try:
-                async for packet in Utils.ensure_model_downloaded(whole_url, model_dir, temp_dir, filename, self.headers):
+                async for packet in Utils.ensure_model_downloaded(
+                    whole_url, model_dir, temp_dir, file["path"], self.headers, expected_size=file["size"]
+                ):
                     if not isinstance(packet, PreDownloadPacket):
                         yield packet
             except HttpClientError as e:

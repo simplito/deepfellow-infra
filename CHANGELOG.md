@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Hugging Face models whose repository has an empty file (e.g. `__init__.py`) install without workarounds.
+
 ### Added
 
 - Models table shows the memory estimate of models that are not installed; the column tooltip explains it.

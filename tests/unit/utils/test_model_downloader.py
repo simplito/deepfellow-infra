@@ -33,9 +33,14 @@ from server.utils.model_downloader import (
     HuggingFaceRepoDownloader,
     HuggingFaceRepoWithBlobsDownloader,
     ModelDownloader,
+    MyFileInfo,
     StandardModelDownloader,
     track_download_progress,
 )
+
+
+def _listed_file(path: str, size: int) -> list[MyFileInfo]:
+    return [{"oid": "oid1", "size": size, "path": path}]
 
 
 def make_http_error(body: str = "error") -> HttpClientError:
@@ -195,25 +200,43 @@ def test_hf_repo_downloader_check_url(url: str, expected_result: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_parses_file_list() -> None:
+async def test_hf_repo_downloader_get_files_parses_file_list() -> None:
     response_data = [
-        {"type": "file", "path": "model.safetensors", "size": 1000},
-        {"type": "file", "path": "config.json", "size": 200},
-        {"type": "directory", "path": "some-dir", "size": 0},
+        {"type": "file", "oid": "oid1", "path": "model.safetensors", "size": 1000, "lfs": {"oid": "sha", "size": 1000, "pointerSize": 134}},
+        {"type": "file", "oid": "oid2", "path": "config.json", "size": 200},
+        {"type": "file", "oid": "e69de29b", "path": "__init__.py", "size": 0},
+        {"type": "directory", "oid": "oid3", "path": "some-dir", "size": 0},
     ]
     mock_response = AsyncMock()
     mock_response.status = 200
     mock_response.json = AsyncMock(return_value=response_data)
 
     with patch("server.utils.model_downloader.ClientSession", make_client_session_mock(mock_response)):
-        filenames, size = await HuggingFaceRepoDownloader.get_filenames("user/repo")
+        files = await HuggingFaceRepoDownloader.get_files("user/repo")
 
-    assert filenames == ["model.safetensors", "config.json"]
-    assert size == 1200
+    assert files == [
+        {"oid": "oid1", "size": 1000, "path": "model.safetensors"},
+        {"oid": "oid2", "size": 200, "path": "config.json"},
+        {"oid": "e69de29b", "size": 0, "path": "__init__.py"},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_raises_http_client_error_on_non_200_status() -> None:
+async def test_hf_repo_downloader_get_files_entry_without_size_raises() -> None:
+    response_data = [{"type": "file", "oid": "oid1", "path": "model.bin"}]
+    mock_response = AsyncMock()
+    mock_response.status = 200
+    mock_response.json = AsyncMock(return_value=response_data)
+
+    with (
+        patch("server.utils.model_downloader.ClientSession", make_client_session_mock(mock_response)),
+        pytest.raises(KeyError, match="size"),
+    ):
+        await HuggingFaceRepoDownloader.get_files("user/repo")
+
+
+@pytest.mark.asyncio
+async def test_hf_repo_downloader_get_files_raises_http_client_error_on_non_200_status() -> None:
     mock_response = AsyncMock()
     mock_response.status = 404
     mock_response.text = AsyncMock(return_value="Not Found")
@@ -223,13 +246,13 @@ async def test_hf_repo_downloader_get_filenames_raises_http_client_error_on_non_
         patch("server.utils.model_downloader.ClientSession", make_client_session_mock(mock_response)),
         pytest.raises(HttpClientError) as exc_info,
     ):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo")
+        await HuggingFaceRepoDownloader.get_files("user/repo")
 
     assert exc_info.value.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_network_error_propagates() -> None:
+async def test_hf_repo_downloader_get_files_network_error_propagates() -> None:
     mock_client_session = MagicMock()
     mock_client_session.return_value.__aenter__ = AsyncMock(side_effect=RuntimeError("network error"))
     mock_client_session.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -238,12 +261,12 @@ async def test_hf_repo_downloader_get_filenames_network_error_propagates() -> No
         patch("server.utils.model_downloader.ClientSession", mock_client_session),
         pytest.raises(RuntimeError, match="network error"),
     ):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo")
+        await HuggingFaceRepoDownloader.get_files("user/repo")
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_invalid_size_raises() -> None:
-    response_data = [{"type": "file", "path": "model.bin", "size": "not-a-number"}]
+async def test_hf_repo_downloader_get_files_invalid_size_raises() -> None:
+    response_data = [{"type": "file", "oid": "oid1", "path": "model.bin", "size": "not-a-number"}]
     mock_response = AsyncMock()
     mock_response.status = 200
     mock_response.json = AsyncMock(return_value=response_data)
@@ -252,18 +275,18 @@ async def test_hf_repo_downloader_get_filenames_invalid_size_raises() -> None:
         patch("server.utils.model_downloader.ClientSession", make_client_session_mock(mock_response)),
         pytest.raises(ValueError, match="not-a-number"),
     ):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo")
+        await HuggingFaceRepoDownloader.get_files("user/repo")
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_uses_revision() -> None:
+async def test_hf_repo_downloader_get_files_uses_revision() -> None:
     mock_response = AsyncMock()
     mock_response.status = 200
-    mock_response.json = AsyncMock(return_value=[{"type": "file", "path": "model.safetensors", "size": 1000}])
+    mock_response.json = AsyncMock(return_value=[{"type": "file", "oid": "oid1", "path": "model.safetensors", "size": 1000}])
     client_session_mock = make_client_session_mock(mock_response)
 
     with patch("server.utils.model_downloader.ClientSession", client_session_mock):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo", revision="v2")
+        await HuggingFaceRepoDownloader.get_files("user/repo", revision="v2")
 
     session_mock = client_session_mock.return_value.__aenter__.return_value
     requested_url = session_mock.get.call_args.args[0]
@@ -271,28 +294,28 @@ async def test_hf_repo_downloader_get_filenames_uses_revision() -> None:
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_sends_given_headers() -> None:
+async def test_hf_repo_downloader_get_files_sends_given_headers() -> None:
     mock_response = AsyncMock()
     mock_response.status = 200
-    mock_response.json = AsyncMock(return_value=[{"type": "file", "path": "model.safetensors", "size": 1000}])
+    mock_response.json = AsyncMock(return_value=[{"type": "file", "oid": "oid1", "path": "model.safetensors", "size": 1000}])
     client_session_mock = make_client_session_mock(mock_response)
 
     with patch("server.utils.model_downloader.ClientSession", client_session_mock):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo", headers={"Authorization": "Bearer x"})
+        await HuggingFaceRepoDownloader.get_files("user/repo", headers={"Authorization": "Bearer x"})
 
     session_mock = client_session_mock.return_value.__aenter__.return_value
     assert session_mock.get.call_args.kwargs["headers"] == {"Authorization": "Bearer x"}
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_sends_no_headers_by_default() -> None:
+async def test_hf_repo_downloader_get_files_sends_no_headers_by_default() -> None:
     mock_response = AsyncMock()
     mock_response.status = 200
-    mock_response.json = AsyncMock(return_value=[{"type": "file", "path": "model.safetensors", "size": 1000}])
+    mock_response.json = AsyncMock(return_value=[{"type": "file", "oid": "oid1", "path": "model.safetensors", "size": 1000}])
     client_session_mock = make_client_session_mock(mock_response)
 
     with patch("server.utils.model_downloader.ClientSession", client_session_mock):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo")
+        await HuggingFaceRepoDownloader.get_files("user/repo")
 
     session_mock = client_session_mock.return_value.__aenter__.return_value
     assert session_mock.get.call_args.kwargs["headers"] == {}
@@ -312,7 +335,7 @@ async def test_hf_repo_downloader_download_uses_revision_in_resolve_url(tmp_path
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.safetensors"], 1000))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.safetensors", 1000))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("user/repo", model_dir, temp_dir, revision="v2")]
@@ -322,14 +345,14 @@ async def test_hf_repo_downloader_download_uses_revision_in_resolve_url(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_get_filenames_url_encodes_revision() -> None:
+async def test_hf_repo_downloader_get_files_url_encodes_revision() -> None:
     mock_response = AsyncMock()
     mock_response.status = 200
-    mock_response.json = AsyncMock(return_value=[{"type": "file", "path": "model.safetensors", "size": 1000}])
+    mock_response.json = AsyncMock(return_value=[{"type": "file", "oid": "oid1", "path": "model.safetensors", "size": 1000}])
     client_session_mock = make_client_session_mock(mock_response)
 
     with patch("server.utils.model_downloader.ClientSession", client_session_mock):
-        await HuggingFaceRepoDownloader.get_filenames("user/repo", revision="refs/pr/1#notes")
+        await HuggingFaceRepoDownloader.get_files("user/repo", revision="refs/pr/1#notes")
 
     session_mock = client_session_mock.return_value.__aenter__.return_value
     requested_url = session_mock.get.call_args.args[0]
@@ -350,7 +373,7 @@ async def test_hf_repo_downloader_download_url_encodes_revision_in_resolve_url(t
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.safetensors"], 1000))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.safetensors", 1000))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("user/repo", model_dir, temp_dir, revision="refs/pr/1#notes")]
@@ -370,7 +393,7 @@ async def test_hf_repo_downloader_download_extracts_model_id_from_tree_url(tmp_p
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.safetensors"], 1000))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.safetensors", 1000))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("https://huggingface.co/user/repo/tree/main", model_dir, temp_dir)]
@@ -390,11 +413,35 @@ async def test_hf_repo_downloader_download_yields_pre_download_packet(tmp_path: 
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.safetensors"], 1000))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.safetensors", 1000))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("user/repo", model_dir, temp_dir)]
 
+    assert isinstance(packets[0], PreDownloadPacket)
+    assert packets[0].file_bytes_size == 1000
+
+
+@pytest.mark.asyncio
+async def test_hf_repo_downloader_download_passes_listed_size_of_each_file(tmp_path: Path) -> None:
+    dl = _make_hf_repo_dl()
+    files: list[MyFileInfo] = [
+        {"oid": "e69de29b", "size": 0, "path": "__init__.py"},
+        {"oid": "oid2", "size": 1000, "path": "model.safetensors"},
+    ]
+    expected_sizes: dict[str, int | None] = {}
+
+    async def mock_ensure(url: str, model_dir: Path, temp_dir: Path, filename: str, *args: Any, expected_size: int | None = None):
+        expected_sizes[filename] = expected_size
+        yield DownloadedPacket(expected_size or 0)
+
+    with (
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=files)),
+        patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
+    ):
+        packets = [p async for p in dl.download("user/repo", tmp_path / "models", tmp_path / "temp")]
+
+    assert expected_sizes == {"__init__.py": 0, "model.safetensors": 1000}
     assert isinstance(packets[0], PreDownloadPacket)
     assert packets[0].file_bytes_size == 1000
 
@@ -411,7 +458,7 @@ async def test_hf_repo_downloader_download_raises_http_exception_on_client_error
         yield
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.gguf"], 100))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.gguf", 100))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=failing_ensure),
         pytest.raises(HTTPException) as exc_info,
     ):
@@ -428,7 +475,7 @@ def make_listing_error(status_code: int, body: str, error_code: str | None = Non
 
 async def _download_with_failing_listing(dl: HuggingFaceRepoDownloader, tmp_path: Path, error: HttpClientError) -> HTTPException:
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(side_effect=error)),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(side_effect=error)),
         pytest.raises(HTTPException) as exc_info,
     ):
         async for _ in dl.download("user/repo", tmp_path / "models", tmp_path / "temp"):
@@ -490,32 +537,30 @@ async def test_hf_repo_downloader_download_other_listing_failures_are_not_report
         pytest.param("", {}, id="without-token"),
     ],
 )
-async def test_hf_repo_downloader_download_passes_token_headers_to_get_filenames(
+async def test_hf_repo_downloader_download_passes_token_headers_to_get_files(
     token: str, expected_headers: dict[str, str], tmp_path: Path
 ) -> None:
     dl = _make_hf_repo_dl(token)
-    get_filenames_mock = AsyncMock(return_value=([], 0))
+    get_files_mock = AsyncMock(return_value=[])
 
-    with patch.object(HuggingFaceRepoDownloader, "get_filenames", new=get_filenames_mock):
+    with patch.object(HuggingFaceRepoDownloader, "get_files", new=get_files_mock):
         packets = [p async for p in dl.download("user/repo", tmp_path / "models", tmp_path / "temp")]
 
-    assert get_filenames_mock.call_args.kwargs["headers"] == expected_headers
+    assert get_files_mock.call_args.kwargs["headers"] == expected_headers
     assert isinstance(packets[-1], SuccessDownloadPacket)
 
 
 @pytest.mark.asyncio
-async def test_hf_repo_downloader_download_other_status_from_get_filenames_goes_through_raise_http_error(tmp_path: Path) -> None:
+async def test_hf_repo_downloader_download_other_status_from_get_files_goes_through_raise_http_error(tmp_path: Path) -> None:
     dl = _make_hf_repo_dl()
     model_dir = tmp_path / "models"
     temp_dir = tmp_path / "temp"
 
-    async def failing_get_filenames(
-        model_id: str, revision: str | None = None, headers: dict[str, str] | None = None
-    ) -> tuple[list[str], int]:
+    async def failing_get_files(model_id: str, revision: str | None = None, headers: dict[str, str] | None = None) -> list[MyFileInfo]:
         raise make_http_error("Invalid credentials in Authorization header")
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(side_effect=failing_get_filenames)),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(side_effect=failing_get_files)),
         pytest.raises(HTTPException) as exc_info,
     ):
         async for _ in dl.download("user/repo", model_dir, temp_dir):
@@ -532,15 +577,15 @@ async def test_hf_repo_downloader_download_http_url_not_matching_hf_pattern_uses
     model_dir.mkdir()
     captured_model_id: list[str] = []
 
-    async def capture(model_id: str, revision: str | None = None, headers: dict[str, str] | None = None) -> tuple[list[str], int]:
+    async def capture(model_id: str, revision: str | None = None, headers: dict[str, str] | None = None) -> list[MyFileInfo]:
         captured_model_id.append(model_id)
-        return ([], 0)
+        return []
 
     async def mock_ensure(*args: Any, **kwargs: Any):
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(side_effect=capture)),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(side_effect=capture)),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("http://not-huggingface.com/model", model_dir, temp_dir)]
@@ -561,7 +606,7 @@ async def test_hf_repo_downloader_download_filters_pre_download_packets_from_ens
         yield DownloadedPacket(100)
 
     with (
-        patch.object(HuggingFaceRepoDownloader, "get_filenames", new=AsyncMock(return_value=(["model.safetensors"], 500))),
+        patch.object(HuggingFaceRepoDownloader, "get_files", new=AsyncMock(return_value=_listed_file("model.safetensors", 500))),
         patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
     ):
         packets = [p async for p in dl.download("user/repo", model_dir, temp_dir)]
@@ -751,6 +796,32 @@ async def test_hf_blobs_downloader_download_creates_blobs_refs_snapshots_dirs_an
     assert (model_dir / "refs").is_dir()
     assert (model_dir / "snapshots" / "commit1").is_dir()
     assert (model_dir / "refs" / "main").read_text() == "commit1"
+
+
+@pytest.mark.asyncio
+async def test_hf_blobs_downloader_download_passes_listed_size_of_empty_file(tmp_path: Path) -> None:
+    dl = _make_hf_blobs_dl(tmp_path)
+    model_dir = tmp_path / "model"
+    files = [{"oid": "e69de29b", "size": 0, "path": "__init__.py"}, {"oid": "abc123", "size": 100, "path": "config.json"}]
+    expected_sizes: dict[str, int | None] = {}
+
+    async def mock_ensure(url: str, blobs_dir: Path, temp_dir: Path, filename: str, *args: Any, expected_size: int | None = None):
+        expected_sizes[filename] = expected_size
+        (blobs_dir / filename).write_bytes(b"x" * (expected_size or 0))
+        yield DownloadedPacket(expected_size or 0)
+
+    with (
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_commit_id", new=AsyncMock(return_value="commit1")),
+        patch.object(HuggingFaceRepoWithBlobsDownloader, "_get_files", new=AsyncMock(return_value=files)),
+        patch("server.utils.model_downloader.Utils.ensure_model_downloaded", side_effect=mock_ensure),
+    ):
+        [p async for p in dl.download("https://huggingface.co/user/repo", model_dir)]
+
+    assert expected_sizes == {"e69de29b": 0, "abc123": 100}
+    symlink = model_dir / "snapshots" / "commit1" / "__init__.py"
+    assert symlink.is_symlink()
+    assert symlink.resolve() == (model_dir / "blobs" / "e69de29b").resolve()
+    assert symlink.read_bytes() == b""
 
 
 async def _downloaded_paths(tmp_path: Path, paths: list[str], **download_kwargs: Any) -> list[str]:
