@@ -84,6 +84,7 @@ import {
 import type { SimulationHandle } from "@/utils/progress-simulation";
 import type { ProgressEvent } from "@/utils/sse-stream";
 import { getStageLabel } from "@/utils/sse-stream";
+import { formatVramEstimate, vramEstimateTooltip } from "@/utils/vram-estimate";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -2008,6 +2009,7 @@ export function ServiceModels({ serviceId }: ServiceModelsProps) {
         loadFailed={modelsQuery.isError && !modelsData}
         onRetryLoad={handleRetryLoadModels}
         serviceId={serviceId}
+        serviceType={serviceInfo?.type}
         isCpuOnly={isCpuOnly}
         installingModelId={installingModelId}
         editingModelId={editingModelId}
@@ -2130,6 +2132,7 @@ type ModelsTableProps = {
   loadFailed: boolean;
   onRetryLoad: () => void;
   serviceId: string;
+  serviceType: string | undefined;
   isCpuOnly: boolean;
   installingModelId: string | null;
   editingModelId: string | null;
@@ -2158,6 +2161,7 @@ const ModelsTable = memo(function ModelsTable({
   loadFailed,
   onRetryLoad,
   serviceId,
+  serviceType,
   isCpuOnly,
   installingModelId,
   editingModelId,
@@ -2180,6 +2184,7 @@ const ModelsTable = memo(function ModelsTable({
   onRestartDocker,
   onUninstallClick,
 }: ModelsTableProps) {
+  const estimateTooltip = vramEstimateTooltip(serviceType, isCpuOnly);
   return (
     <div className="border rounded-lg">
       <Table>
@@ -2198,10 +2203,21 @@ const ModelsTable = memo(function ModelsTable({
                       <Info className="h-3 w-3 text-muted-foreground" />
                     </span>
                   </TooltipTrigger>
-                  <TooltipContent>
-                    {isCpuOnly
-                      ? "Estimate based on the model architecture. Values are in GiB (binary gigabytes)."
-                      : "Estimate based on the model architecture. Values are in GiB (binary gigabytes). Does not account for the CUDA context overhead on the GPU."}
+                  <TooltipContent className="max-w-xs">
+                    {estimateTooltip.text}
+                    {estimateTooltip.docsUrl && (
+                      <>
+                        {" "}
+                        <a
+                          href={estimateTooltip.docsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline"
+                        >
+                          Details in the docs.
+                        </a>
+                      </>
+                    )}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
@@ -2539,11 +2555,7 @@ const ModelRow = memo(function ModelRow({
       </TableCell>
       <TableCell className="font-mono text-sm">{model.size || "N/A"}</TableCell>
       <TableCell className="font-mono text-sm">
-        {isInstalled
-          ? model.vram_estimate_gb != null
-            ? `${model.vram_estimate_gb.toFixed(1)}GB`
-            : "—"
-          : null}
+        {formatVramEstimate(model.vram_estimate_gb, isInstalled)}
       </TableCell>
       <TableCell>
         {isInstalled && installedSpecEntries.length > 0 && !hasProgressStage ? (
