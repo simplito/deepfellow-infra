@@ -254,6 +254,56 @@ async def test_ensure_model_downloaded_raises_when_temp_file_empty(tmp_path: Pat
             pass
 
 
+def _fake_download_writing(content: bytes):
+    async def fake_download(url: str, path: Path, headers: dict[str, str]):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        yield DownloadedPacket(len(content))
+
+    return fake_download
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [b"", b"downloaded"], ids=["empty", "non_empty"])
+async def test_ensure_model_downloaded_saves_file_matching_expected_size(tmp_path: Path, content: bytes):
+    with patch("server.utils.core.download_file", side_effect=_fake_download_writing(content)):
+        packets = [
+            p
+            async for p in Utils.ensure_model_downloaded(
+                "https://example.com/__init__.py",
+                model_dir=tmp_path / "model",
+                temp_dir=tmp_path / "tmp",
+                expected_size=len(content),
+            )
+        ]
+
+    success = [p for p in packets if isinstance(p, SuccessDownloadPacket)]
+    assert len(success) == 1
+    assert success[0].local_path == tmp_path / "model" / "__init__.py"
+    assert success[0].local_path.read_bytes() == content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected_size"), [(b"", 10), (b"short", 10), (b"downloaded", 0)], ids=["empty", "shorter", "not_empty"]
+)
+async def test_ensure_model_downloaded_rejects_file_not_matching_expected_size(tmp_path: Path, content: bytes, expected_size: int):
+    with (
+        patch("server.utils.core.download_file", side_effect=_fake_download_writing(content)),
+        pytest.raises(RuntimeError, match="Downloaded file size does not match the listed size"),
+    ):
+        async for _ in Utils.ensure_model_downloaded(
+            "https://example.com/model.bin",
+            model_dir=tmp_path / "model",
+            temp_dir=tmp_path / "tmp",
+            expected_size=expected_size,
+        ):
+            pass
+
+    assert not (tmp_path / "model" / "model.bin").exists()
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
 @pytest.mark.asyncio
 async def test_ensure_model_downloaded_timeout_raises_504(tmp_path: Path):
     async def fake_download(url: str, path: Path, headers: dict[str, str]):
