@@ -9,14 +9,14 @@ import functools
 import json
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 import aiohttp
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from scripts.get_huggingface_models import (
     ModelIncompatibleError,
@@ -29,6 +29,8 @@ from server.config import get_main_dir
 from server.docker import (
     DockerImage,
     DockerOptions,
+    StartProgress,
+    StartWatch,
 )
 from server.endpointregistry import CapacityState, ProxyOptions, RegistrationId, RegistrationOptions
 from server.models.api import EMBEDDINGS_ENDPOINTS, STT_ENDPOINTS, ModelProps
@@ -153,6 +155,25 @@ _ADAPTER_CREATED_MARKER = ".registry_created"
 #: The only `--max-lora-rank` values vLLM accepts; any other value makes the container fail to start.
 _VLLM_ALLOWED_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 
+_DEFAULT_STARTUP_DEADLINE = "30m"
+_DURATION_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
+_STALL_LIMIT_S = 600
+# Log substrings that mark a vLLM startup phase, in startup order. Display only: vLLM's wording changes between
+# versions, so the startup outcome never depends on these.
+_STARTUP_PHASES: tuple[tuple[str, str], ...] = (
+    ("loading safetensors", "loading_weights"),
+    ("loading weights", "loading_weights"),
+    ("starting torch.compile", "compiling"),
+    ("compiling a graph", "compiling"),
+    ("autotuning process starts", "autotuning"),
+    ("running flashinfer autotune", "autotuning"),
+    ("capturing cuda graphs", "capturing_cuda_graphs"),
+    ("starting vllm", "starting_api_server"),
+)
+
+# "v0.31.0", "v0.31.0-ubuntu2404", "v0.31.0-x86_64": the default (CUDA-suffix-less) build of a release
+_PLAIN_RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+(-(aarch64|x86_64))?(-ubuntu\d+)?$")
+
 
 def _round_up_lora_rank(rank: int) -> int:
     """Round a LoRA adapter's rank up to the smallest `--max-lora-rank` value vLLM accepts.
@@ -189,6 +210,42 @@ def _hf_source(spec: dict[str, Any]) -> tuple[Any, Any, Any]:
     return (spec.get("hf_id") or None, spec.get("revision") or None, spec.get("model_type") or "llm")
 
 
+def _empty_to_none(value: object) -> object:
+    return None if value == "" else value
+
+
+# Docker's duration format, restricted to one unit: the same value is the container healthcheck's `start_period`.
+# An empty string (a cleared form field) means "not set".
+type StartPeriod = Annotated[Annotated[str, Field(pattern=r"^[1-9]\d*[smh]$")] | None, BeforeValidator(_empty_to_none)]
+
+
+def detect_startup_phase(lines: Sequence[str], current: str | None) -> str | None:
+    """Return the startup phase named by the latest of *lines* that names one, else *current*."""
+    phase = current
+    for line in lines:
+        lower = line.lower()
+        phase = next((name for marker, name in _STARTUP_PHASES if marker in lower), phase)
+    return phase
+
+
+def startup_progress_reporter(stream: Stream[StreamChunk]) -> Callable[[StartProgress], None]:
+    """Return a StartWatch.on_progress callback that emits the startup progress on the install stream."""
+    phase: str | None = None
+
+    def report(progress: StartProgress) -> None:
+        nonlocal phase
+        phase = detect_startup_phase(progress.new_lines, phase)
+        data = {"elapsed_s": progress.elapsed_s, "last_log": progress.last_log, "phase": phase}
+        stream.emit(StreamChunkProgress(type="progress", stage="install", value=0, data=data))
+
+    return report
+
+
+def parse_start_period_seconds(value: str) -> int:
+    """Convert a `StartPeriod` value (e.g. `90s`, `30m`, `1h`) to seconds."""
+    return int(value[:-1]) * _DURATION_UNIT_SECONDS[value[-1]]
+
+
 class VllmModel(BaseModel):
     hf_id: str
     revision: str | None = None
@@ -211,6 +268,8 @@ class VllmModel(BaseModel):
     # non-"llm" registry entry, for which modality support isn't computed).
     supports_vision: bool | None = None
     supports_audio: bool | None = None
+    healthcheck_start_period: StartPeriod = None
+    """How long the container may take to start; overridden by the install option of the same name."""
 
 
 class VllmCustomModel(BaseModel):
@@ -231,6 +290,7 @@ type ImageTypes = Literal["cpu", "gpu"]
 class VllmRegistryEntry(TypedDict):
     name: str
     size: str
+    healthcheck_start_period: NotRequired[str]
 
 
 class VllmLlmRegistryEntry(VllmRegistryEntry, total=False):
@@ -250,10 +310,6 @@ class VllmConst(BaseModel):
     models: dict[str, VllmModel]
 
 
-# "v0.31.0", "v0.31.0-ubuntu2404", "v0.31.0-x86_64": the default (CUDA-suffix-less) build of a release
-_PLAIN_RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+(-(aarch64|x86_64))?(-ubuntu\d+)?$")
-
-
 def _is_gpu_tag(tag: str) -> bool:
     """Whether the tag of the GPU vLLM repo is a CUDA build: explicit `-cu*` or the plain release tag."""
     if "cpu" in tag.lower():
@@ -270,6 +326,7 @@ def _read_models() -> dict[str, VllmModel]:
             map[entry["name"]] = VllmModel(
                 hf_id=entry["name"],
                 size=entry["size"],
+                healthcheck_start_period=entry.get("healthcheck_start_period"),
                 model_type="llm",
                 supports_vision=entry.get("supports_vision"),
                 supports_audio=entry.get("supports_audio"),
@@ -278,18 +335,21 @@ def _read_models() -> dict[str, VllmModel]:
             map[entry["name"]] = VllmModel(
                 hf_id=entry["name"],
                 size=entry["size"],
+                healthcheck_start_period=entry.get("healthcheck_start_period"),
                 model_type="reranker",
             )
         for entry in registry.get("embeddings", []):
             map[entry["name"]] = VllmModel(
                 hf_id=entry["name"],
                 size=entry["size"],
+                healthcheck_start_period=entry.get("healthcheck_start_period"),
                 model_type="embedding",
             )
         for entry in registry.get("stts", []):
             map[entry["name"]] = VllmModel(
                 hf_id=entry["name"],
                 size=entry["size"],
+                healthcheck_start_period=entry.get("healthcheck_start_period"),
                 model_type="stt",
             )
         return map
@@ -341,6 +401,12 @@ class VllmModelOptions(BaseModel):
     quantization: str | None = None
     extra_args: dict[str, str] = {}
     extra_envs: dict[str, str] = {}
+    healthcheck_start_period: StartPeriod = None
+
+
+def resolve_startup_deadline(opts: VllmModelOptions, model: VllmModel) -> str:
+    """Return the model's startup deadline: the install option, else the catalog entry, else the default."""
+    return opts.healthcheck_start_period or model.healthcheck_start_period or _DEFAULT_STARTUP_DEADLINE
 
 
 @dataclass
@@ -578,6 +644,16 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                     description="Additional environment variables passed to the vLLM container.",
                     required=False,
                     placeholder="extra_envs",
+                ),
+                ModelField(
+                    type="text",
+                    name="healthcheck_start_period",
+                    description=(
+                        "How long the model may take to start before the install fails, "
+                        f"e.g. 45m or 1h (default {_DEFAULT_STARTUP_DEADLINE})."
+                    ),
+                    required=False,
+                    placeholder=_DEFAULT_STARTUP_DEADLINE,
                 ),
             ]
         )
@@ -1531,6 +1607,7 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                     env_vars.update(parsed_model_options.extra_envs)
 
                     image = self._get_image(use_gpu, info.options.spec.get("image_version") if info.options else None)
+                    startup_deadline = resolve_startup_deadline(parsed_model_options, model)
 
                     subnet = self.docker_service.get_docker_subnet()
                     service_name = f"{self.get_service_id(instance)}-{normalize_name(model_id)}"
@@ -1553,8 +1630,17 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                             "interval": "80s",
                             "timeout": "60s",
                             "retries": "3",
-                            "start_period": "240s",
+                            "start_period": startup_deadline,
                         },
+                        start_watch=StartWatch(
+                            deadline_s=parse_start_period_seconds(startup_deadline),
+                            stall_s=min(_STALL_LIMIT_S, parse_start_period_seconds(startup_deadline)),
+                            on_progress=startup_progress_reporter(stream),
+                            timeout_hint=(
+                                "The model may need more time to start: set the model option healthcheck_start_period "
+                                f"(now {startup_deadline}), e.g. 1h."
+                            ),
+                        ),
                     )
                     try:
                         docker_exposed_port, user_model_length, restarted, adopted = await self._start_vllm_container_with_retry(

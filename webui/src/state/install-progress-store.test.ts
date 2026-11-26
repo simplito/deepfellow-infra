@@ -15,6 +15,7 @@ import {
   clearServiceInstallProgress,
   getSnapshot,
   normalizeProgress,
+  parseStartupInfo,
   setModelInstallProgress,
   setServiceInstallProgress,
 } from "./install-progress-store";
@@ -292,4 +293,129 @@ describe("normalizeProgress", () => {
       expect(normalizeProgress(progress)).toBeUndefined();
     },
   );
+});
+
+describe("parseStartupInfo", () => {
+  it("reads the backend's startup data", () => {
+    expect(
+      parseStartupInfo({
+        elapsed_s: 95,
+        last_log: "torch.compile",
+        phase: "compiling",
+      }),
+    ).toEqual({ elapsedS: 95, lastLog: "torch.compile", phase: "compiling" });
+  });
+
+  it("keeps missing log and phase as null", () => {
+    expect(parseStartupInfo({ elapsed_s: 5, last_log: null })).toEqual({
+      elapsedS: 5,
+      lastLog: null,
+      phase: null,
+    });
+  });
+
+  it("ignores data without elapsed time", () => {
+    expect(parseStartupInfo({})).toBeUndefined();
+    expect(parseStartupInfo({ local_model_path: "/x" })).toBeUndefined();
+    expect(parseStartupInfo(undefined)).toBeUndefined();
+  });
+});
+
+describe("setModelInstallProgress with startup info", () => {
+  const startup = {
+    elapsedS: 30,
+    lastLog: "Loading weights",
+    phase: "loading_weights",
+  };
+
+  it("keeps startup info when the value lags behind the simulated one", () => {
+    const id = uid();
+    setModelInstallProgress("vllm", id, { stage: "install", value: 0.6 });
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0,
+      startup,
+    });
+    expect(getSnapshot().models[`vllm::${id}`]).toEqual({
+      stage: "install",
+      value: 0.6,
+      startup,
+    });
+  });
+
+  it("keeps startup info across simulation ticks of the same stage", () => {
+    const id = uid();
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0,
+      startup,
+    });
+    setModelInstallProgress("vllm", id, { stage: "install", value: 0.7 });
+    expect(getSnapshot().models[`vllm::${id}`]).toEqual({
+      stage: "install",
+      value: 0.7,
+      startup,
+    });
+  });
+
+  it("replaces startup info with newer one", () => {
+    const id = uid();
+    const later = {
+      elapsedS: 60,
+      lastLog: "torch.compile",
+      phase: "compiling",
+    };
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0.5,
+      startup,
+    });
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0,
+      startup: later,
+    });
+    expect(getSnapshot().models[`vllm::${id}`]?.startup).toEqual(later);
+  });
+
+  it("drops startup info once the stage completes", () => {
+    const id = uid();
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0.5,
+      startup,
+    });
+    setModelInstallProgress("vllm", id, { stage: "install", value: 1 });
+    expect(getSnapshot().models[`vllm::${id}`]).toEqual({
+      stage: "install",
+      value: 1,
+    });
+  });
+
+  it("drops startup info on a stage change", () => {
+    const id = uid();
+    setModelInstallProgress("vllm", id, {
+      stage: "download",
+      value: 0.5,
+      startup,
+    });
+    setModelInstallProgress("vllm", id, { stage: "install", value: 0 });
+    expect(getSnapshot().models[`vllm::${id}`]?.startup).toBeUndefined();
+  });
+
+  it("does not notify for an identical update", () => {
+    const id = uid();
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0.5,
+      startup,
+    });
+    const before = getSnapshot();
+    setModelInstallProgress("vllm", id, {
+      stage: "install",
+      value: 0,
+      startup,
+    });
+    expect(getSnapshot()).toBe(before);
+  });
 });

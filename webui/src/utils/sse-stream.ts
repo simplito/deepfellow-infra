@@ -13,6 +13,8 @@ export interface ProgressEvent {
   type: "progress" | "finish";
   stage?: "install" | "download";
   value?: number; // 0.0 to 1.0
+  // Extra progress details, e.g. the startup info of a starting vLLM container (see `parseStartupInfo`).
+  data?: Record<string, unknown>;
   status?: "ok" | "error";
   // On failure this is a plain error string. On success it's the backend's full
   // result object, dumped as-is (e.g. `{ status, details, requires_oauth }` for an install,
@@ -92,4 +94,16 @@ export function getStageLabel(stage: string): string {
     default:
       return stage;
   }
+}
+
+// "compiling, 3:05" - a starting container's phase (if known) and how long it has been starting.
+export function formatStartup(startup: {
+  elapsedS: number;
+  phase: string | null;
+}): string {
+  const total = Math.max(0, Math.floor(startup.elapsedS));
+  const elapsed = `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  return startup.phase
+    ? `${startup.phase.replaceAll("_", " ")}, ${elapsed}`
+    : elapsed;
 }

@@ -6,13 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-### Fixed
-
-- Hugging Face models whose repository has an empty file (e.g. `__init__.py`) install without workarounds.
-
 ### Added
 
 - Models table shows the memory estimate of models that are not installed; the column tooltip explains it.
+- vLLM model option `healthcheck_start_period` (e.g. `1h`) sets how long a model may take to start; the install shows the startup phase and elapsed time.
+
+### Fixed
+
+- Hugging Face models whose repository has an empty file (e.g. `__init__.py`) install without workarounds.
+- Large vLLM models that need several minutes to start (e.g. FlashInfer kernel tuning) no longer fail the install as unhealthy: Infra now waits up to 30 minutes by default, and fails at once with the container log if vLLM exits or stops logging for 10 minutes.
 
 ## [0.41.0] - 2026-11-25
 

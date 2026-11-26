@@ -11,16 +11,19 @@ import re
 import shlex
 import shutil
 import socket
+import time
 import uuid
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn, NotRequired, TypedDict, cast
 
 import yaml
 from aiodocker import Docker, DockerError
 from aiodocker.networks import DockerNetwork
+from aiohttp import ClientError
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -81,10 +84,6 @@ _GATEWAY_MODE_IPV4_OPTION = "com.docker.network.bridge.gateway_mode_ipv4"
 _GATEWAY_MODE_IPV6_OPTION = "com.docker.network.bridge.gateway_mode_ipv6"
 
 
-def _format_version(version: tuple[int, ...]) -> str:
-    return ".".join(map(str, version))
-
-
 #: First patched release of each docker line for CVE-2024-29018 (the internal DNS resolver forwards a container's queries to
 #: external nameservers even on an `internal` network, so data can leak out through DNS); every line not listed below is unpatched.
 _DNS_LEAK_FIXED_VERSIONS = ((23, 0, 11), (25, 0, 5), (26, 0, 0))
@@ -93,15 +92,6 @@ _DNS_LEAK_WARNING = (
     "to external nameservers, so a container can still leak data through DNS. Upgrade Docker to 26.0.0 or newer "
     "(or 25.0.5 / 23.0.11), or don't run untrusted containers without internet access."
 )
-
-
-def _is_vulnerable_to_internal_dns_leak(version: tuple[int, ...]) -> bool:
-    """Return True for a docker version older than the fix of its line for CVE-2024-29018."""
-    padded = (*version, 0, 0, 0)[:3]
-    for fixed in _DNS_LEAK_FIXED_VERSIONS:
-        if padded[0] == fixed[0]:
-            return padded < fixed
-    return padded[0] < 26
 
 
 _CUDA_DRIVER_TOO_OLD = ("cuda driver version is insufficient", "the nvidia driver on your system is too old")
@@ -113,6 +103,41 @@ _GPU_DRIVER_PATTERNS = (
     "nvml error",
     "driver/library version mismatch",
 )
+
+# Matches Docker's actual name-conflict wording, e.g.:
+#   Conflict. The container name "/ollama" is already in use by container "abc123"...
+# Anchored on "container name ... is already in use" rather than the bare "is already in use"
+# substring, so unrelated errors that happen to share that tail (e.g. port-bind failures) aren't
+# misclassified as a name conflict and routed into orphan-adoption.
+_CONTAINER_NAME_CONFLICT_RE = re.compile(r"container name .*is already in use", re.IGNORECASE)
+
+# A DNS label's limit - with docker_subnet a suffixed container name is the hostname DF Infra connects to (get_container_host).
+_MAX_HOSTNAME_LENGTH = 63
+
+_EXEC_FORMAT_ERROR_RE = re.compile(r"(?<!/)exec (?:\S+|user process caused): exec format error", re.IGNORECASE)
+
+_DOCKER_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$")
+_DOCKER_LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})) ?(.*)$")
+
+DEFAULT_VARIANTS = {
+    "arm": "v7",
+    "arm64": "v8",
+}
+
+_BYTE_SIZE_UNITS = {"b": 1, "k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2, "g": 1024**3, "gb": 1024**3, "t": 1024**4, "tb": 1024**4}
+
+
+def _format_version(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
+def _is_vulnerable_to_internal_dns_leak(version: tuple[int, ...]) -> bool:
+    """Return True for a docker version older than the fix of its line for CVE-2024-29018."""
+    padded = (*version, 0, 0, 0)[:3]
+    for fixed in _DNS_LEAK_FIXED_VERSIONS:
+        if padded[0] == fixed[0]:
+            return padded < fixed
+    return padded[0] < 26
 
 
 def _diagnose_gpu_error(text: str) -> str | None:
@@ -136,19 +161,6 @@ def _diagnose_gpu_error(text: str) -> str | None:
             "without a reboot. Run `nvidia-smi` on the host to verify driver status."
         )
     return None
-
-
-# Matches Docker's actual name-conflict wording, e.g.:
-#   Conflict. The container name "/ollama" is already in use by container "abc123"...
-# Anchored on "container name ... is already in use" rather than the bare "is already in use"
-# substring, so unrelated errors that happen to share that tail (e.g. port-bind failures) aren't
-# misclassified as a name conflict and routed into orphan-adoption.
-_CONTAINER_NAME_CONFLICT_RE = re.compile(r"container name .*is already in use", re.IGNORECASE)
-
-_EXEC_FORMAT_ERROR_RE = re.compile(r"(?<!/)exec (?:\S+|user process caused): exec format error", re.IGNORECASE)
-
-# A DNS label's limit - with docker_subnet a suffixed container name is the hostname DF Infra connects to (get_container_host).
-_MAX_HOSTNAME_LENGTH = 63
 
 
 def _short_log_snippet(logs: str) -> str:
@@ -181,12 +193,6 @@ def _extract_error_excerpt(logs: str) -> str:
 def _is_container_name_conflict(text: str) -> bool:
     """Return True if *text* indicates a docker container name collision."""
     return _CONTAINER_NAME_CONFLICT_RE.search(text) is not None
-
-
-DEFAULT_VARIANTS = {
-    "arm": "v7",
-    "arm64": "v8",
-}
 
 
 def normalize_docker_platform(platform_str: str) -> str:
@@ -225,6 +231,18 @@ def _platform_start_error(
             f"(exec format error). Container {options.name} {failure}."
         )
     return None
+
+
+def _fmt_seconds(seconds: float) -> str:
+    """Format a duration for messages: `90 s`, `10 min`, `1 h 30 min`."""
+    total = int(seconds)
+    if total < 120 or total % 60:
+        return f"{total} s"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} h {rest} min" if rest else f"{hours} h"
 
 
 def _strip_tag_keep_digest(image: str) -> str:
@@ -318,6 +336,34 @@ def _normalize_env_vars(env_vars: Mapping[str, object] | None) -> dict[str, str]
     }
 
 
+@dataclass(frozen=True)
+class StartProgress:
+    """A snapshot of a starting container, passed to `StartWatch.on_progress`."""
+
+    elapsed_s: int
+    last_log: str | None
+    new_lines: list[str]
+
+
+@dataclass(frozen=True)
+class StartWatch:
+    """Have DF Infra itself wait for the container to start, instead of `docker compose up --wait`.
+
+    The container is ready once its healthcheck command succeeds. The start fails at once when the container exits
+    or restarts, when it writes no log line for `stall_s` seconds, or when it is not ready after `deadline_s` seconds
+    from its start. `timeout_hint` is appended to the stall/deadline error message.
+    """
+
+    deadline_s: int
+    stall_s: int
+    on_progress: Callable[[StartProgress], None] | None = None
+    timeout_hint: str | None = None
+    poll_interval_s: float = 5.0
+    progress_heartbeat_s: float = 30.0
+    command_timeout_s: float = 30.0
+    tail_lines: int = 30
+
+
 class DockerOptions:
     def __init__(
         self,
@@ -338,6 +384,7 @@ class DockerOptions:
         user: str | None = None,
         subnet: str | None = None,
         internet_access: bool = True,
+        start_watch: StartWatch | None = None,
     ):
         self.name = name
         self.image = image
@@ -356,6 +403,7 @@ class DockerOptions:
         self.user = user
         self.subnet = subnet
         self.internet_access = internet_access
+        self.start_watch = start_watch
 
     @property
     def env_vars(self) -> dict[str, str]:
@@ -387,6 +435,65 @@ def _suffixed_container_name(options: DockerOptions) -> str | None:
     if not container_name or container_name == options.name or not container_name.startswith(options.name):
         return None
     return container_name
+
+
+def _watches_start(options: DockerOptions) -> bool:
+    """Whether DF Infra waits for this container's start itself (see StartWatch) instead of `compose up --wait`."""
+    return options.start_watch is not None and bool(options.container_name)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _parse_docker_timestamp(value: str) -> datetime | None:
+    """Parse Docker's RFC 3339 timestamp with nanoseconds (e.g. `StartedAt`), which `fromisoformat` can't take as is."""
+    match = _DOCKER_TIMESTAMP_RE.match(value)
+    if not match:
+        return None
+    base, fraction, zone = match.groups()
+    micro = (fraction or "0")[:6].ljust(6, "0")
+    return datetime.fromisoformat(f"{base}.{micro}{'+00:00' if zone == 'Z' else zone}")
+
+
+def _timestamp_ns(value: str) -> int | None:
+    """Return a Docker RFC 3339 timestamp as nanoseconds since the epoch - full precision, unlike `datetime`."""
+    match = _DOCKER_TIMESTAMP_RE.match(value)
+    if not match:
+        return None
+    base, fraction, zone = match.groups()
+    seconds = int(datetime.fromisoformat(f"{base}{'+00:00' if zone == 'Z' else zone}").timestamp())
+    return seconds * 1_000_000_000 + int((fraction or "0")[:9].ljust(9, "0"))
+
+
+def _healthcheck_exec_args(test: str | list[str]) -> list[str] | None:
+    """Turn a compose healthcheck `test` into arguments for `docker exec`, or None if it runs nothing."""
+    if isinstance(test, str):
+        return ["sh", "-c", test]
+    if test and test[0] == "CMD-SHELL":
+        return ["sh", "-c", " ".join(test[1:])]
+    if test and test[0] == "CMD":
+        return test[1:]
+    return None
+
+
+def _split_timestamped_lines(output: str) -> list[tuple[str, str]]:
+    """Split `docker logs --timestamps` output into (timestamp, text) pairs, sorted by timestamp.
+
+    Only "\n" ends a log line: progress bars redraw with "\r" inside one line, and only the last redraw is kept as
+    its text. A piece that doesn't start with a timestamp is skipped, as it can't be ordered or resumed from.
+    """
+    lines: list[tuple[str, str]] = []
+    for raw in output.split("\n"):
+        if match := _DOCKER_LOG_LINE_RE.match(raw):
+            redraws = [part for part in match[2].split("\r") if part.strip()]
+            lines.append((match[1], redraws[-1].strip() if redraws else ""))
+    lines.sort(key=lambda line: _timestamp_ns(line[0]) or 0)
+    return lines
 
 
 class DockerNotInstalledError(Exception):
@@ -547,9 +654,6 @@ def _container_command_matches(actual_cmd: list[str] | None, configured_command:
         except ValueError:
             return False
     return actual_cmd == expected_cmd
-
-
-_BYTE_SIZE_UNITS = {"b": 1, "k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2, "g": 1024**3, "gb": 1024**3, "t": 1024**4, "tb": 1024**4}
 
 
 def _parse_byte_size(value: str) -> int | None:
@@ -976,10 +1080,10 @@ class DockerService:
         """Get user for docker."""
         return "0:0" if self.is_rootless else f"{os.getuid()}:{os.getgid()}"
 
-    async def start_docker_compose(self, docker_compose_file_path: Path) -> CommandResult2:
-        """Start given docker compose."""
+    async def start_docker_compose(self, docker_compose_file_path: Path, *, wait: bool = True) -> CommandResult2:
+        """Start given docker compose; with `wait`, return only once its containers are running/healthy."""
         docker_compose_cmd = self.docker_compose_cmd
-        cmd_parts = [*docker_compose_cmd.split(), "-f", str(docker_compose_file_path), "up", "-d", "--wait"]
+        cmd_parts = [*docker_compose_cmd.split(), "-f", str(docker_compose_file_path), "up", "-d", *(["--wait"] if wait else [])]
         result = await Utils.run_command(cmd_parts)
         if result.exit_code != 0:
             raise DockerComposeStartError(result.stdout, result.stderr)
@@ -1572,21 +1676,21 @@ class DockerService:
         try:
             if not is_running and not has_difference:
                 if port is not None and self.port_service.is_port_available(port):
-                    start_output = await self.start_docker_compose(compose_path)
+                    start_output = await self._start_compose(compose_path, options)
                 else:
                     port = await self.create_compose_file(compose_path, options)
                     wrote_compose_file = True
-                    start_output = await self.start_docker_compose(compose_path)
+                    start_output = await self._start_compose(compose_path, options)
             elif not is_running and has_difference:
                 port = await self.create_compose_file(compose_path, options)
                 wrote_compose_file = True
-                start_output = await self.start_docker_compose(compose_path)
+                start_output = await self._start_compose(compose_path, options)
             elif is_running and has_difference:
                 logger.debug("%s config changed, restarting", options.service_name)
                 await self.stop_docker_compose(compose_path)
                 port = await self.create_compose_file(compose_path, options)
                 wrote_compose_file = True
-                start_output = await self.start_docker_compose(compose_path)
+                start_output = await self._start_compose(compose_path, options)
         except DockerComposeStartError as exc:
             exc_output = "\n".join(filter(None, [exc.stdout, exc.stderr]))
             if _is_container_name_conflict(exc_output):
@@ -1616,11 +1720,23 @@ class DockerService:
         msg = f"Failed to start {options.name}: {short or 'unknown error, see server logs for details'}"
         raise AppError(msg) from None
 
+    async def _start_compose(self, compose_path: Path, options: DockerOptions) -> CommandResult2:
+        """Start the compose stack, leaving the wait for readiness to `_watch_container_start` when options ask for it."""
+        if _watches_start(options):
+            return await self.start_docker_compose(compose_path, wait=False)
+        return await self.start_docker_compose(compose_path)
+
     async def _assert_compose_healthy(self, compose_path: Path, options: DockerOptions, start_output: CommandResult2 | None) -> None:
         """Raise AppError if the container is not healthy after starting."""
         is_healthy = await self.is_docker_compose_healthy(compose_path, options.service_name)
         if is_healthy:
             return
+        await self._raise_start_failure(compose_path, options, start_output, f"Container {options.name} failed to become healthy")
+
+    async def _raise_start_failure(
+        self, compose_path: Path, options: DockerOptions, start_output: CommandResult2 | None, reason: str
+    ) -> NoReturn:
+        """Raise the error for a container that did not start: GPU diagnosis, else *reason* with the error lines of its logs."""
         logs = ""
         with suppress(Exception):
             logs = await self.get_docker_compose_logs(compose_path)
@@ -1654,10 +1770,159 @@ class DockerService:
                 ],
             )
         )
-        msg = f"Container {options.name} failed to become healthy"
-        if short:
-            msg = f"{msg}:\n{short}"
+        msg = f"{reason}:\n{short}" if short else reason
         raise AppError(msg)
+
+    async def _watch_container_start(self, compose_path: Path, options: DockerOptions, start_output: CommandResult2 | None) -> None:
+        """Wait until the container's healthcheck command succeeds, failing early on exit, restart or stalled logs.
+
+        See StartWatch for the rules. Times are measured from the container's own start, so a container that was
+        already starting before this call (e.g. restarted by Docker after a host reboot) gets no extra time.
+        """
+        watch = options.start_watch
+        container_name = options.container_name
+        if watch is None or not container_name:
+            msg = "_watch_container_start needs options.start_watch and options.container_name"
+            raise ValueError(msg)
+
+        baseline = await self._inspect_starting_container(compose_path, options, start_output, watch, container_name)
+        state = baseline.get("State", {}) or {}
+        restart_count0 = int(baseline.get("RestartCount", 0) or 0)
+        started_at = str(state.get("StartedAt") or "")
+        started = _parse_docker_timestamp(started_at)
+        already_running_s = max(0.0, (datetime.now(UTC) - started).total_seconds()) if started else 0.0
+        watch_started = _monotonic()
+        last_activity = watch_started
+        last_progress = float("-inf")
+        since = started_at or None
+        last_log: str | None = None
+        health_args = (
+            _healthcheck_exec_args(options.healthcheck["test"]) if options.healthcheck and options.healthcheck.get("test") else None
+        )
+
+        while True:
+            elapsed = already_running_s + (_monotonic() - watch_started)
+            if await self._check_starting_container(
+                compose_path, options, start_output, watch, container_name, restart_count0, health_args
+            ):
+                return
+
+            new_lines = await self._read_new_log_lines(container_name, since, watch)
+            now = _monotonic()
+            if new_lines:
+                since = new_lines[-1][0]
+                last_log = new_lines[-1][1]
+                last_activity = now
+            if watch.on_progress and (new_lines or now - last_progress >= watch.progress_heartbeat_s):
+                last_progress = now
+                watch.on_progress(StartProgress(elapsed_s=int(elapsed), last_log=last_log, new_lines=[text for _, text in new_lines]))
+
+            if now - last_activity > watch.stall_s:
+                await self._raise_start_timeout(container_name, options, watch, f"stalled: no log line for {_fmt_seconds(watch.stall_s)}")
+            if elapsed > watch.deadline_s:
+                await self._raise_start_timeout(container_name, options, watch, f"was not ready within {_fmt_seconds(watch.deadline_s)}")
+            await _sleep(watch.poll_interval_s)
+
+    async def _inspect_starting_container(
+        self, compose_path: Path, options: DockerOptions, start_output: CommandResult2 | None, watch: StartWatch, container_name: str
+    ) -> dict[str, Any]:
+        """Inspect the container the watch starts from, retrying transient Docker API failures a few times."""
+        attempts_left = 3
+        while True:
+            attempts_left -= 1
+            try:
+                return await asyncio.wait_for(self._inspect_container(container_name), watch.command_timeout_s)
+            except DockerError as e:
+                if e.status == 404:
+                    await self._raise_start_failure(
+                        compose_path, options, start_output, f"Container {options.name} disappeared while starting"
+                    )
+                error: Exception = e
+            except (TimeoutError, OSError, TypeError, ClientError) as e:
+                error = e
+            if not attempts_left:
+                msg = f"Could not inspect container {options.name} after starting it: {error}"
+                raise AppError(msg) from error
+            await _sleep(watch.poll_interval_s)
+
+    async def _check_starting_container(
+        self,
+        compose_path: Path,
+        options: DockerOptions,
+        start_output: CommandResult2 | None,
+        watch: StartWatch,
+        container_name: str,
+        restart_count0: int,
+        health_args: list[str] | None,
+    ) -> bool:
+        """Return whether the starting container is ready; raise if it exited, restarted or is gone.
+
+        A failed or timed-out inspect is treated as "not ready yet" - the next poll tries again.
+        """
+        try:
+            info = await asyncio.wait_for(self._inspect_container(container_name), watch.command_timeout_s)
+        except DockerError as e:
+            if e.status == 404:
+                await self._raise_start_failure(compose_path, options, start_output, f"Container {options.name} disappeared while starting")
+            return False
+        except (TimeoutError, OSError, TypeError, ClientError):
+            return False
+        state = info.get("State", {}) or {}
+        if state.get("Status") in ("exited", "dead"):
+            reason = f"Container {options.name} exited while starting (exit code {state.get('ExitCode')})"
+            await self._raise_start_failure(compose_path, options, start_output, reason)
+        if state.get("Restarting") or int(info.get("RestartCount", 0) or 0) > restart_count0:
+            reason = f"Container {options.name} crashed and was restarted while starting"
+            await self._raise_start_failure(compose_path, options, start_output, reason)
+        if state.get("Status") != "running":
+            return False
+        # Docker's own healthcheck passing is enough: a single slow probe of an already healthy container (e.g. one
+        # that kept running while DF Infra restarted) must not fail it.
+        if (state.get("Health", {}) or {}).get("Status") == "healthy":
+            return True
+        return await self._probe_container_health(container_name, health_args, watch)
+
+    async def _probe_container_health(self, container_name: str, health_args: list[str] | None, watch: StartWatch) -> bool:
+        """Run the container's healthcheck command now; a container without one counts as ready once running."""
+        if health_args is None:
+            return True
+        try:
+            result = await asyncio.wait_for(Utils.run_command(["docker", "exec", container_name, *health_args]), watch.command_timeout_s)
+        except (TimeoutError, OSError):
+            return False
+        return result.exit_code == 0
+
+    async def _read_new_log_lines(self, container_name: str, since: str | None, watch: StartWatch) -> list[tuple[str, str]]:
+        """Return the container's log lines written after *since*, as (timestamp, text); empty on any failure."""
+        cmd = ["docker", "logs", "--timestamps", *(["--since", since] if since else []), container_name]
+        try:
+            result = await asyncio.wait_for(Utils.run_command(cmd), watch.command_timeout_s)
+        except (TimeoutError, OSError):
+            return []
+        if result.exit_code != 0:
+            return []
+        lines = _split_timestamped_lines("\n".join(filter(None, [result.stdout, result.stderr])))
+        since_ns = _timestamp_ns(since) if since else None
+        # `--since` is inclusive, so the line at *since* comes back again. Compared as times, not text: `StartedAt` has
+        # its trailing zeros trimmed and a log driver may write a local offset instead of `Z`.
+        return [line for line in lines if since_ns is None or (_timestamp_ns(line[0]) or 0) > since_ns]
+
+    async def _raise_start_timeout(self, container_name: str, options: DockerOptions, watch: StartWatch, what: str) -> NoReturn:
+        """Raise the error for a container that is running but never became ready, with the tail of its log."""
+        tail_lines = watch.tail_lines
+        tail = ""
+        with suppress(Exception):
+            result = await asyncio.wait_for(
+                Utils.run_command(["docker", "logs", "--tail", str(tail_lines), container_name]), watch.command_timeout_s
+            )
+            tail = "\n".join(filter(None, [result.stdout, result.stderr]))
+        logger.error("Container %s %s — last log lines:\n%s", options.name, what, _bounded_for_logging(tail))
+        parts = [f"Container {options.name} {what}."]
+        if watch.timeout_hint:
+            parts.append(watch.timeout_hint)
+        if tail:
+            parts.append(f"Last {tail_lines} log lines:\n{tail}")
+        raise AppError("\n".join(parts))
 
     async def install_and_run_docker(self, options: DockerOptions) -> tuple[int, bool, bool]:
         """Run docker compose and return (port, whether the container was (re)started, whether it was adopted).
@@ -1724,7 +1989,9 @@ class DockerService:
         logger.debug("docker_compose_start: %s is_running=%s has_difference=%s", options.service_name, is_running, has_difference)
 
         start_output, port, adopted = await self._ensure_compose_running(compose_path, options, is_running, has_difference, port)
-        if not adopted:
+        if not adopted and _watches_start(options):
+            await self._watch_container_start(compose_path, options, start_output)
+        elif not adopted:
             await self._assert_compose_healthy(compose_path, options, start_output)
 
         if not port and options.subnet:

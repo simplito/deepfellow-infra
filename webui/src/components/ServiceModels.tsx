@@ -62,6 +62,7 @@ import { findImageVersionField, planImageUpdate } from "@/lib/imageUpdate";
 import {
   clearModelInstallProgress,
   getSnapshot,
+  parseStartupInfo,
   setModelInstallProgress,
   useModelInstallProgress,
 } from "@/state/install-progress-store";
@@ -379,7 +380,11 @@ export function ServiceModels({ serviceId }: ServiceModelsProps) {
             if (event.type === "progress" && stage && value !== undefined) {
               currentStage = stage;
               hasRealProgressByModelRef.current[modelId] = true;
-              setModelInstallProgress(serviceId, modelId, { stage, value });
+              setModelInstallProgress(serviceId, modelId, {
+                stage,
+                value,
+                startup: parseStartupInfo(event.data),
+              });
               return;
             }
 
@@ -558,7 +563,11 @@ export function ServiceModels({ serviceId }: ServiceModelsProps) {
                 if (event.type === "progress" && stage && value !== undefined) {
                   currentStage = stage;
                   hasRealProgressByModelRef.current[modelId] = true;
-                  setModelInstallProgress(serviceId, modelId, { stage, value });
+                  setModelInstallProgress(serviceId, modelId, {
+                    stage,
+                    value,
+                    startup: parseStartupInfo(event.data),
+                  });
                   syncProgressToast(modelId);
                 } else if (event.type === "finish") {
                   if (event.status === "ok") {
@@ -2483,6 +2492,7 @@ const ModelRow = memo(function ModelRow({
               (installedInfo?.stage as "install" | "download")
             }
             value={currentProgress?.value ?? installedInfo?.value ?? 0}
+            startup={currentProgress?.startup}
             variant="default"
             simulated={!hasRealProgressByModelRef.current?.[model.id]}
           />

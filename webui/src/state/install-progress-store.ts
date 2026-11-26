@@ -3,10 +3,39 @@ import { useSyncExternalStore } from "react";
 // "rollback" is a client-side-only label (ServicesList.tsx) - the backend never sends it.
 export type InstallStage = "install" | "download" | "rollback";
 
+// What a starting model container is doing (vLLM), sent in the install stage's progress `data`.
+export type StartupInfo = {
+  elapsedS: number;
+  lastLog: string | null;
+  phase: string | null;
+};
+
 export type InstallProgress = {
   stage: InstallStage;
   value: number;
+  startup?: StartupInfo;
 };
+
+export function parseStartupInfo(data: unknown): StartupInfo | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const record = data as Record<string, unknown>;
+  const elapsed = record.elapsed_s;
+  if (typeof elapsed !== "number" || !Number.isFinite(elapsed))
+    return undefined;
+  return {
+    elapsedS: elapsed,
+    lastLog: typeof record.last_log === "string" ? record.last_log : null,
+    phase: typeof record.phase === "string" ? record.phase : null,
+  };
+}
+
+function sameStartup(a: StartupInfo | undefined, b: StartupInfo | undefined) {
+  return (
+    a?.elapsedS === b?.elapsedS &&
+    a?.lastLog === b?.lastLog &&
+    a?.phase === b?.phase
+  );
+}
 
 const STAGE_ORDER: Record<InstallStage, number> = {
   download: 0,
@@ -115,10 +144,35 @@ export function setModelInstallProgress(
   progress: InstallProgress | undefined,
 ) {
   const key = modelKey(serviceId, modelId);
-  const next = normalizeProgress(progress);
   const prev = snapshot.models[key];
-  if (shouldIgnoreProgressUpdate(prev, next)) return;
-  if (prev?.stage === next?.stage && prev?.value === next?.value) return;
+  const normalized = normalizeProgress(progress);
+  // Startup info outlives value-only updates (simulation ticks) within the same stage, until the stage completes.
+  const startup =
+    normalized && normalized.value >= 1
+      ? undefined
+      : (normalized?.startup ??
+        (prev?.stage === normalized?.stage ? prev?.startup : undefined));
+  const next = normalized && startup ? { ...normalized, startup } : normalized;
+  if (shouldIgnoreProgressUpdate(prev, next)) {
+    // The value may lag behind the simulated one, but the startup info is still news.
+    if (prev && next?.startup && prev.stage === next.stage) {
+      if (sameStartup(prev.startup, next.startup)) return;
+      setSnapshot({
+        ...snapshot,
+        models: {
+          ...snapshot.models,
+          [key]: { ...prev, startup: next.startup },
+        },
+      });
+    }
+    return;
+  }
+  if (
+    prev?.stage === next?.stage &&
+    prev?.value === next?.value &&
+    sameStartup(prev?.startup, next?.startup)
+  )
+    return;
   setSnapshot({
     ...snapshot,
     models: {
