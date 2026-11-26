@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from scripts.get_huggingface_models import HfRepoAccessError, ModelIncompatibleError
 from scripts.utils.hf_common import HfErrorKind
-from server.docker import ContainerStatus
+from server.docker import ContainerStatus, StartProgress
 from server.models.models import AddCustomModelIn, InstallModelIn, ListModelsFilters, UninstallModelIn
 from server.models.services import GpuStats, InstallServiceIn, UninstallServiceIn
 from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
@@ -36,6 +36,10 @@ from server.services.vllm_service import (
     _const,  # pyright: ignore[reportPrivateUsage]
     _read_models,  # pyright: ignore[reportPrivateUsage]
     _round_up_lora_rank,  # pyright: ignore[reportPrivateUsage]
+    detect_startup_phase,
+    parse_start_period_seconds,
+    resolve_startup_deadline,
+    startup_progress_reporter,
 )
 from server.utils.core import (
     CommandResult,
@@ -382,6 +386,7 @@ def test_generate_instance_config_embeds_definition_when_in_registry(svc: VllmSe
         "lora_rank": None,
         "supports_vision": None,
         "supports_audio": None,
+        "healthcheck_start_period": None,
     }
 
 
@@ -5151,3 +5156,280 @@ async def test_install_model_embedding_serves_tokenizer_from_model_dir(svc: Vllm
     tokenizer = deps["endpoint_registry"].register_embeddings_as_proxy.call_args.kwargs["tokenizer"]
     archive = await tokenizer()
     assert zipfile.ZipFile(io.BytesIO(archive)).namelist() == ["tokenizer.json", "tokenizer_config.json"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("90s", 90),
+        ("45m", 2700),
+        ("2h", 7200),
+    ],
+)
+def test_parse_start_period_seconds_converts_units(value: str, expected: int):
+    result = parse_start_period_seconds(value)
+
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("option", "catalog", "expected"),
+    [
+        (None, None, "30m"),
+        (None, "45m", "45m"),
+        ("10m", "45m", "10m"),
+        ("10m", None, "10m"),
+    ],
+)
+def test_resolve_startup_deadline_prefers_option_then_catalog_then_default(option: str | None, catalog: str | None, expected: str):
+    opts = VllmModelOptions(healthcheck_start_period=option)
+    model = VllmModel(hf_id="org/model", size="1GB", healthcheck_start_period=catalog)
+
+    result = resolve_startup_deadline(opts, model)
+
+    assert result == expected
+
+
+def test_vllm_model_options_treats_empty_start_period_as_unset():
+    opts = VllmModelOptions(healthcheck_start_period="")
+
+    assert opts.healthcheck_start_period is None
+
+
+@pytest.mark.parametrize("value", ["10", "10d", "m10", "1.5h", " 10m", "0s", "0m", "05m"])
+def test_vllm_model_options_rejects_invalid_start_period(value: str):
+    with pytest.raises(ValidationError):
+        VllmModelOptions(healthcheck_start_period=value)
+
+
+@pytest.mark.asyncio
+@patch.object(VllmService, "_download_model_or_set_progress", new_callable=AsyncMock)
+async def test_install_model_rejects_invalid_start_period_before_download(
+    mock_download_model_or_set_progress: AsyncMock, svc: VllmService, deps: dict[str, Any]
+):
+    _setup_install_mocks(svc, deps)
+    model_id = next(iter(svc.models["default"]))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await svc._install_model("default", model_id, InstallModelIn(spec={"healthcheck_start_period": "10 minutes"}))  # pyright: ignore[reportPrivateUsage]
+
+    assert exc_info.value.status_code == 400
+    assert mock_download_model_or_set_progress.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "catalog", "expected"),
+    [
+        ({}, None, "30m"),
+        ({}, "45m", "45m"),
+        ({"healthcheck_start_period": "10m"}, "45m", "10m"),
+    ],
+)
+@patch.object(VllmService, "get_specified_hardware_parts", return_value=[])
+@patch("server.services.vllm_service.get_base_url", return_value="http://localhost:8000")
+@patch("server.services.vllm_service.get_model_dir_context_window", new_callable=AsyncMock, return_value=4096)
+@patch.object(VllmService, "_download_model_or_set_progress", new_callable=AsyncMock)
+async def test_install_model_sets_healthcheck_start_period_from_deadline(
+    mock_download_model_or_set_progress: AsyncMock,
+    mock_get_model_dir_context_window: AsyncMock,
+    mock_get_base_url: MagicMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    spec: dict[str, Any],
+    catalog: str | None,
+    expected: str,
+    svc: VllmService,
+    deps: dict[str, Any],
+    tmp_path: Path,
+):
+    _setup_install_mocks(svc, deps)
+    mock_download_model_or_set_progress.return_value = tmp_path / "model"
+    svc.models["default"]["slow-model"] = VllmModel(hf_id="org/slow-model", size="1GB", healthcheck_start_period=catalog)
+
+    promise = await svc._install_model("default", "slow-model", InstallModelIn(spec=spec))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert docker_options.healthcheck == {
+        "test": "curl --fail http://localhost:8000/health || exit 1",
+        "interval": "80s",
+        "timeout": "60s",
+        "retries": "3",
+        "start_period": expected,
+    }
+
+
+def test_get_model_type_spec_has_healthcheck_start_period_field(svc: VllmService):
+    spec = svc.get_model_type_spec("default", "llm")
+
+    field = next(f for f in spec.fields if f.name == "healthcheck_start_period")
+    assert field.type == "text"
+    assert field.required is False
+    assert field.placeholder == "30m"
+
+
+@pytest.mark.parametrize(
+    ("lines", "current", "expected"),
+    [
+        (["Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00,  1.86it/s]"], None, "loading_weights"),
+        (["(EngineCore pid=145) INFO [default_loader.py:543] Loading weights took 0.57 seconds"], None, "loading_weights"),
+        (["(EngineCore pid=145) INFO [monitor.py:40] [backbone] Starting torch.compile"], "loading_weights", "compiling"),
+        (
+            ["(EngineCore pid=145) INFO [backends.py:421] [backbone] Compiling a graph for compile range (1, 2048) takes 10.25 s"],
+            None,
+            "compiling",
+        ),
+        (["flashinfer.jit: [Autotuner]: Autotuning process starts ..."], "compiling", "autotuning"),
+        (["(EngineCore pid=145) INFO [kernel_warmup.py:476] Running FlashInfer autotune with 2048 tokens"], None, "autotuning"),
+        (["Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [01:14<00:00]"], "autotuning", "capturing_cuda_graphs"),
+        (["(APIServer pid=1) INFO [entry.py:139] Starting vLLM server on http://0.0.0.0:8000"], None, "starting_api_server"),
+        (["(EngineCore pid=145) INFO [core.py:153] Initializing a V1 LLM engine with config: enable_flashinfer_autotune=True"], None, None),
+        (["Loading weights took 0.57 seconds", "some unrelated line"], None, "loading_weights"),
+        (["Loading weights took 0.57 seconds", "[backbone] Starting torch.compile"], None, "compiling"),
+        (["unrelated"], "compiling", "compiling"),
+        ([], None, None),
+    ],
+)
+def test_detect_startup_phase_follows_latest_known_line(lines: list[str], current: str | None, expected: str | None):
+    result = detect_startup_phase(lines, current)
+
+    assert result == expected
+
+
+def test_startup_progress_reporter_emits_install_progress_with_remembered_phase():
+    stream = Stream[StreamChunk]()
+    report = startup_progress_reporter(stream)
+
+    report(StartProgress(elapsed_s=12, last_log="Loading weights took 12 s", new_lines=["Loading weights took 12 s"]))
+    report(StartProgress(elapsed_s=42, last_log="Loading weights took 12 s", new_lines=[]))
+
+    assert stream._history == [  # pyright: ignore[reportPrivateUsage]
+        StreamChunkProgress(
+            type="progress",
+            stage="install",
+            value=0,
+            data={"elapsed_s": 12, "last_log": "Loading weights took 12 s", "phase": "loading_weights"},
+        ),
+        StreamChunkProgress(
+            type="progress",
+            stage="install",
+            value=0,
+            data={"elapsed_s": 42, "last_log": "Loading weights took 12 s", "phase": "loading_weights"},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "deadline_s", "stall_s"),
+    [
+        ({}, 1800, 600),
+        ({"healthcheck_start_period": "1h"}, 3600, 600),
+        ({"healthcheck_start_period": "5m"}, 300, 300),
+    ],
+)
+@patch.object(VllmService, "get_specified_hardware_parts", return_value=[])
+@patch("server.services.vllm_service.get_base_url", return_value="http://localhost:8000")
+@patch("server.services.vllm_service.get_model_dir_context_window", new_callable=AsyncMock, return_value=4096)
+@patch.object(VllmService, "_download_model_or_set_progress", new_callable=AsyncMock)
+async def test_install_model_watches_container_start(
+    mock_download_model_or_set_progress: AsyncMock,
+    mock_get_model_dir_context_window: AsyncMock,
+    mock_get_base_url: MagicMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    spec: dict[str, Any],
+    deadline_s: int,
+    stall_s: int,
+    svc: VllmService,
+    deps: dict[str, Any],
+    tmp_path: Path,
+):
+    _setup_install_mocks(svc, deps)
+    mock_download_model_or_set_progress.return_value = tmp_path / "model"
+    model_id = next(iter(svc.models["default"]))
+
+    promise = await svc._install_model("default", model_id, InstallModelIn(spec=spec))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    watch = deps["docker_service"].install_and_run_docker.call_args.args[0].start_watch
+    assert watch.deadline_s == deadline_s
+    assert watch.stall_s == stall_s
+    assert "healthcheck_start_period" in watch.timeout_hint
+
+
+@pytest.mark.asyncio
+@patch.object(VllmService, "get_specified_hardware_parts", return_value=[])
+@patch("server.services.vllm_service.get_base_url", return_value="http://localhost:8000")
+@patch("server.services.vllm_service.get_model_dir_context_window", new_callable=AsyncMock, return_value=4096)
+@patch.object(VllmService, "_download_model_or_set_progress", new_callable=AsyncMock)
+async def test_install_model_reports_startup_progress_on_install_stream(
+    mock_download_model_or_set_progress: AsyncMock,
+    mock_get_model_dir_context_window: AsyncMock,
+    mock_get_base_url: MagicMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    svc: VllmService,
+    deps: dict[str, Any],
+    tmp_path: Path,
+):
+    _setup_install_mocks(svc, deps)
+    mock_download_model_or_set_progress.return_value = tmp_path / "model"
+    model_id = next(iter(svc.models["default"]))
+
+    async def _start(options: Any) -> tuple[int, bool, bool]:
+        options.start_watch.on_progress(
+            StartProgress(elapsed_s=95, last_log="[backbone] Starting torch.compile", new_lines=["[backbone] Starting torch.compile"])
+        )
+        return 8000, True, False
+
+    deps["docker_service"].install_and_run_docker = AsyncMock(side_effect=_start)
+
+    promise = await svc._install_model("default", model_id, InstallModelIn(spec={}))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    startup_chunks = [chunk for chunk in promise.progress._history if chunk["type"] == "progress" and chunk["data"]]  # pyright: ignore[reportPrivateUsage]
+    assert startup_chunks == [
+        StreamChunkProgress(
+            type="progress",
+            stage="install",
+            value=0,
+            data={"elapsed_s": 95, "last_log": "[backbone] Starting torch.compile", "phase": "compiling"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_install_model_retries_on_kv_cache_error_from_start_watch(svc: VllmService, deps: dict[str, Any], tmp_path: Path):
+    nvidia = MagicMock(spec=NvidiaGpuInfo)
+    deps["hardware"].gpus = [nvidia]
+    svc2 = VllmService(**deps)
+    svc2.instances_info["default"].installed = _make_installed_info(hardware=True)
+    exited_error = AppError(
+        "Container df-vllm-model exited while starting (exit code 1):\n"
+        "ValueError: To serve at least one request with the models's max seq len (131072), "
+        "(4.0 GiB KV cache is needed, which is larger than the available KV cache memory (3.37 GiB). "
+        "Based on the available memory, the estimated maximum model length is 110256."
+    )
+    deps["docker_service"].install_and_run_docker = AsyncMock(side_effect=[exited_error, (8000, True, False)])
+    deps["docker_service"].get_docker_subnet.return_value = None
+    deps["docker_service"].get_docker_container_name.return_value = "container"
+    deps["docker_service"].get_container_host.return_value = "localhost"
+    deps["docker_service"].get_container_port.return_value = 8000
+    deps["docker_service"].stop_docker = AsyncMock()
+    model_id = next(iter(svc2.models["default"]))
+
+    with (
+        patch.object(svc2, "_download_model_or_set_progress", new_callable=AsyncMock, return_value=tmp_path / "model"),
+        patch("server.services.vllm_service.get_model_dir_context_window", new_callable=AsyncMock, return_value=131072),
+        patch("server.services.vllm_service.get_base_url", return_value="http://localhost:8000"),
+        patch.object(svc2, "get_specified_hardware_parts", return_value=[nvidia]),
+        patch.object(svc2, "is_given_hardware_support_gpu", return_value=True),
+    ):
+        promise = await svc2._install_model("default", model_id, InstallModelIn(spec={"gpu_memory_utilization": 0.5}))  # pyright: ignore[reportPrivateUsage]
+        result = await promise.wait()
+
+    assert result.status == "OK"
+    assert deps["docker_service"].install_and_run_docker.call_count == 2
+    retried_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert "110256" in retried_options.command
+    assert retried_options.start_watch is not None
+    assert deps["docker_service"].stop_docker.call_count == 1
