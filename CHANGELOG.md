@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `--port` flag for `just dev` sets the port of the development server
 - Models table shows the memory estimate of models that are not installed; the column tooltip explains it.
 - vLLM model option `healthcheck_start_period` (e.g. `1h`) sets how long a model may take to start; the install shows the startup phase and elapsed time.
 
