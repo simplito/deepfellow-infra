@@ -31,6 +31,13 @@ Requires [just](https://github.com/casey/just). To start the development server:
 just dev
 ```
 
+It listens on port 8086. To use another port, for example when an Infra installed through the CLI already holds 8086,
+pass `--port`:
+
+```bash
+just dev --port 8001
+```
+
 `webui2/` holds a proof of concept that installs the DeepFellow Dashboard as this service's web UI, in place of
 `webui/`. It is not what the image serves today. See [`webui2/README.md`](webui2/README.md).
 

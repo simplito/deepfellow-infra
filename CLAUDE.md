@@ -12,7 +12,7 @@ All Python commands use `uv` via `just`. Run from the project root.
 
 | Command | Purpose |
 |---------|---------|
-| `just dev` | Start backend (localhost:8086, hot-reload, debug logging) |
+| `just dev [FLAGS]` | Start backend (localhost:8086, hot-reload, debug logging); `just dev --port 8001` picks another port |
 | `just test [FLAGS]` | Run pytest with coverage |
 | `just ntest [FLAGS]` | Same but parallel (`-n auto`) |
 | `just test-unit [FLAGS]` | Run only `tests/unit` with coverage |
@@ -86,7 +86,7 @@ Copy `example.env` to `.env` to get started. See `server/config.py` for full lis
 ## Gotchas
 
 - App requires Docker socket at runtime (`/run/user/1000/docker.sock` rootless or `/var/run/docker.sock` standard)
-- WebUI dev server proxies to backend — set `VITE_DF_SERVER_URL=http://localhost:8086/`
+- WebUI dev server proxies to backend — set `VITE_DF_SERVER_URL=http://localhost:8086/` (the port of `just dev`)
 - Auth is validated separately from linting: `just auth-static` (static) and `just auth-runtime` (runtime)
 
 ## Development Workflow
