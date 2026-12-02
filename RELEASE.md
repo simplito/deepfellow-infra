@@ -39,22 +39,32 @@ release, about an hour (see `tests/e2e/README.md`). The MR can't be merged until
 ### 7. Merge the MR to main.
 
 Only if nothing was merged to `main` since the release branch was created: the MR must not say the source branch is
-behind the target branch. Otherwise those commits would be tagged without the e2e run: recreate the release branch from `main`, so the
-pipeline runs again on everything that gets tagged.
+behind the target branch. Otherwise those commits would be tagged without the e2e run. Do not recreate the branch
+automatically: stop the release and decide the next step.
+
+- Recreate the release branch from `main`: it brings those changes into the release and the pipeline runs the e2e
+  suite again on everything that gets tagged.
+- Or wait, if the release should not carry those changes.
 
 ### 8. Wait for the pipeline on `main` to finish
 
 It builds the image of the merge commit, which the tag in step 9 publishes as the release, and deploys it to staging.
-It runs no e2e: the release branch did (step 6), and step 7 ensures the merge commit holds the same code. The push to
+It runs no e2e: the release branch did (step 6), and step 7 ensures the merge commit holds the same code as the branch. The push to
 GitHub happens on the tag.
 
 ### 9. Tag the merge commit on `main`
 
+Tag the merge commit by its SHA, not the tip of `main`. Anything merged to `main` while you waited for the pipeline
+in step 8 is not in the release: it did not run e2e and has no entry in the release's changelog section.
+
 ```bash
-git checkout main && git pull
-git tag v0.31.0
+glab mr view <IID> -F json | jq -r .merge_commit_sha
+git fetch origin
+git tag v0.31.0 <merge_commit_sha>
 git push origin v0.31.0
 ```
+
+`<IID>` is the number of the release MR from step 5.
 
 ## Tag format
 
