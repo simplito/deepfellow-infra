@@ -314,16 +314,20 @@ def test_parse_tags_full_returns_empty(html: str) -> None:
 
 
 _MODEL_HTML = """
-<div>
-  <span x-test-model-namespace class="">myorg</span>
+<div class="group px-4 py-3">
+  <a href="/myorg/mymodel:latest" class="block something">mymodel:latest</a>
+  <input class="command hidden" value="myorg/mymodel:latest" />
+  <p class="col-span-2">4.1 GB</p>
 </div>
 <div class="group px-4 py-3">
-  <a class="block something">mymodel:7b</a>
+  <a href="/myorg/mymodel:7b" class="block something">mymodel:7b</a>
+  <input class="command hidden" value="myorg/mymodel:7b" />
   <p class="col-span-2">4.1 GB</p>
   <p class="col-span-2">128K</p>
 </div>
 <div class="group px-4 py-3">
-  <a class="block something">mymodel:cloud</a>
+  <a href="/myorg/mymodel:cloud" class="block something">mymodel:cloud</a>
+  <input class="command hidden" value="myorg/mymodel:cloud" />
   <p class="col-span-2">4.1 GB</p>
 </div>
 """
@@ -438,8 +442,60 @@ def test_parse_model_page_only_tags_filter() -> None:
     assert parse_model_page(_MODEL_HTML, ["nonexistent"]) == []
 
 
-def test_parse_model_page_namespace_prepended() -> None:
-    assert all(e["name"].startswith("myorg/") for e in parse_model_page(_MODEL_HTML, None))
+def test_parse_model_page_name_from_pull_command() -> None:
+    entries = parse_model_page(_MODEL_HTML, None)
+
+    assert [e["name"] for e in entries] == ["myorg/mymodel", "myorg/mymodel:7b"]
+
+
+def test_parse_model_page_only_tags_matches_namespaced_name() -> None:
+    entries = parse_model_page(_MODEL_HTML, ["myorg/mymodel"])
+
+    assert [e["name"] for e in entries] == ["myorg/mymodel"]
+
+
+def test_parse_model_page_library_pull_command_stays_bare() -> None:
+    html = """
+    <div class="group px-4 py-3">
+      <a href="/library/qwen:7b" class="block something">qwen:7b</a>
+      <input class="command hidden" value="qwen:7b" />
+    </div>
+    """
+
+    entries = parse_model_page(html, None, None)
+
+    assert [e["name"] for e in entries] == ["qwen:7b"]
+
+
+@pytest.mark.parametrize(
+    ("namespace", "expected"),
+    [
+        ("myorg", ["myorg/mymodel", "myorg/mymodel:7b"]),
+        (None, ["mymodel", "mymodel:7b"]),
+    ],
+)
+def test_parse_model_page_without_pull_command_falls_back_to_namespace(namespace: str | None, expected: list[str]) -> None:
+    html = """
+    <div class="group px-4 py-3"><a class="block something">mymodel:latest</a></div>
+    <div class="group px-4 py-3"><a class="block something">mymodel:7b</a></div>
+    """
+
+    entries = parse_model_page(html, None, namespace)
+
+    assert [e["name"] for e in entries] == expected
+
+
+def test_parse_model_page_skip_suffixes_ignores_namespace() -> None:
+    html = """
+    <div class="group px-4 py-3">
+      <a class="block something">mymodel:7b</a>
+      <input class="command hidden" value="my-cloud/mymodel:7b" />
+    </div>
+    """
+
+    entries = parse_model_page(html, None)
+
+    assert [e["name"] for e in entries] == ["my-cloud/mymodel:7b"]
 
 
 def test_parse_model_page_part_without_block_class_skipped() -> None:
@@ -778,6 +834,33 @@ async def test_fetch_extra_model_no_tag_fetches_model_and_tags_pages() -> None:
     assert name == "testmodel"
     assert category == "embeddings"
     assert call_count == 2
+
+
+_NAMESPACED_MODEL_HTML = """\
+<div class="group px-4 py-3">
+  <a href="/myorg/mymodel:7b" class="block something">mymodel:7b</a>
+  <input class="command hidden" value="myorg/mymodel:7b" />
+  <p class="col-span-2">4 GB</p>
+</div>
+"""
+
+_NAMESPACED_TAGS_HTML = """\
+<div class="group px-4 py-3">
+  <a href="/myorg/mymodel:7b">mymodel:7b</a>
+  <span class="font-mono text-xs">abc123</span>
+</div>
+"""
+
+
+@pytest.mark.asyncio
+@patch("scripts.get_ollama_models.fetch_with_fallback", new_callable=AsyncMock)
+async def test_fetch_extra_model_no_tag_keeps_namespace_and_hash(mock_fetch_with_fallback: AsyncMock) -> None:
+    mock_fetch_with_fallback.side_effect = [_NAMESPACED_TAGS_HTML, _NAMESPACED_MODEL_HTML]
+
+    _, name, entries = await fetch_extra_model(MagicMock(), asyncio.Semaphore(1), "myorg/mymodel", "llms", False, {})
+
+    assert name == "myorg/mymodel"
+    assert [(e["name"], e["hash"]) for e in entries] == [("myorg/mymodel:7b", "abc123")]
 
 
 @pytest.mark.asyncio
