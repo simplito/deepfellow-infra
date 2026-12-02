@@ -238,6 +238,14 @@ def test_loaded_firecrawl_model_has_no_docker_tags_field(svc: McpService) -> Non
     assert not any(f.type == "docker-tags" for f in model.model_spec.fields)
 
 
+def test_loaded_firecrawl_model_disables_feedback_tools(svc: McpService):
+    model = svc.models["default"]["firecrawl"]
+
+    assert model.options is not None
+    assert model.options.env_vars["FIRECRAWL_NO_SEARCH_FEEDBACK"] == "1"
+    assert model.options.env_vars["FIRECRAWL_NO_ENDPOINT_FEEDBACK"] == "1"
+
+
 def test_attach_docker_tags_field_skips_proxy_models(svc: McpService) -> None:
     proxy_model = SrvMcpModel(
         model_props=MagicMock(),
@@ -3546,6 +3554,8 @@ async def test_get_duplicate_spec_catalog_model_merges_default_envs_with_install
         "HOST": "0.0.0.0",
         "PORT": "3000",
         "FIRECRAWL_API_KEY": "secret-key",
+        "FIRECRAWL_NO_SEARCH_FEEDBACK": "1",
+        "FIRECRAWL_NO_ENDPOINT_FEEDBACK": "1",
     }
 
 

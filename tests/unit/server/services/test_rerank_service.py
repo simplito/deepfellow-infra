@@ -915,6 +915,32 @@ async def test_install_instance_sets_keep_alive_env_var(svc: RerankService, deps
 
 
 @pytest.mark.asyncio
+@patch("server.services.rerank_service.get_base_url", return_value="http://localhost:8089")
+@patch.object(RerankService, "get_specified_hardware_parts", return_value=[])
+@patch.object(RerankService, "_verify_docker_image", new_callable=AsyncMock)
+@patch.object(RerankService, "_download_image_or_set_progress", new_callable=AsyncMock)
+async def test_install_instance_disables_huggingface_hub_telemetry(
+    mock_download_image_or_set_progress: AsyncMock,
+    mock_verify_docker_image: AsyncMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    mock_get_base_url: MagicMock,
+    svc: RerankService,
+    deps: dict[str, Any],
+):
+    deps["docker_service"].get_docker_subnet.return_value = None
+    deps["docker_service"].get_docker_container_name.return_value = "df-rerank"
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(8089, True, False))
+    deps["docker_service"].get_container_host.return_value = "localhost"
+    deps["docker_service"].get_container_port.return_value = 8089
+
+    promise = await svc._install_instance("default", InstallServiceIn(spec={}))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert docker_options.env_vars["HF_HUB_DISABLE_TELEMETRY"] == "1"
+
+
+@pytest.mark.asyncio
 async def test_install_instance_loads_default_models_when_missing(svc: RerankService, deps: dict[str, Any]) -> None:
     svc.instances_info["extra"] = Instance(None, None, {}, InstanceConfig())
     del svc.models["default"]

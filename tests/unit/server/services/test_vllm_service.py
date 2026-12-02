@@ -1355,6 +1355,31 @@ async def test_install_model_passes_json_extra_arg_verbatim(
 
 
 @pytest.mark.asyncio
+@patch.object(VllmService, "get_specified_hardware_parts", return_value=[])
+@patch("server.services.vllm_service.get_base_url", return_value="http://localhost:8000")
+@patch("server.services.vllm_service.get_model_dir_context_window", new_callable=AsyncMock, return_value=4096)
+@patch.object(VllmService, "_download_model_or_set_progress", new_callable=AsyncMock)
+async def test_install_model_disables_vllm_usage_stats(
+    mock_download_model_or_set_progress: AsyncMock,
+    mock_get_model_dir_context_window: AsyncMock,
+    mock_get_base_url: MagicMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    svc: VllmService,
+    deps: dict[str, Any],
+    tmp_path: Path,
+):
+    _setup_install_mocks(svc, deps)
+    mock_download_model_or_set_progress.return_value = tmp_path / "model"
+    model_id = next(iter(svc.models["default"]))
+
+    promise = await svc._install_model("default", model_id, InstallModelIn(spec={}))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    docker_options = deps["docker_service"].install_and_run_docker.call_args.args[0]
+    assert docker_options.env_vars["VLLM_NO_USAGE_STATS"] == "1"
+
+
+@pytest.mark.asyncio
 async def test_install_model_dedups_download_by_revision_aware_key(svc: VllmService, deps: dict[str, Any], tmp_path: Path) -> None:
     """Two custom models sharing an hf_id but differing only by revision must not share a download dedup key.
 

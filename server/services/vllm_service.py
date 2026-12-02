@@ -1602,6 +1602,7 @@ class VllmService(Base2Service[InstalledInfo, DownloadedInfo]):
                     env_vars = dict(model.env_vars or {})
                     env_vars["HF_HUB_OFFLINE"] = "1"
                     env_vars["HF_HOME"] = self.hugging_face_cache_path
+                    env_vars["VLLM_NO_USAGE_STATS"] = "1"
                     if not use_gpu:
                         env_vars["VLLM_USE_V1"] = "1"
                     env_vars.update(parsed_model_options.extra_envs)

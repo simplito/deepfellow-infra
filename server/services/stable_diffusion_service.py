@@ -425,6 +425,7 @@ class StableDiffusionService(Base2Service[InstalledInfo, DownloadedInfo]):
                     "retries": "3",
                     "start_period": "60s",
                 },
+                command="python launch.py --debug --skip-all --server-name 0.0.0.0 --quick --api-log --log sdnext.log",
             )
             docker_exposed_port, _, _ = await self.docker_service.install_and_run_docker(docker_options)
 

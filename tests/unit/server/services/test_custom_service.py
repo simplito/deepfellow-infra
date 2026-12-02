@@ -1639,6 +1639,37 @@ def test_create_bge_m3_model_gpu_image(deps: dict[str, Any]) -> None:
     assert "cuda" in docker_opts.image
 
 
+def test_create_bge_m3_model_disables_huggingface_hub_telemetry(svc: CustomService):
+    model = create_bge_m3_model(svc, "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU"})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars["HF_HUB_DISABLE_TELEMETRY"] == "1"  # pyright: ignore[reportOptionalSubscript]
+
+
+def test_create_gliner_model_disables_huggingface_hub_telemetry(svc: CustomService):
+    model = create_gliner_model(svc, "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU"})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars["HF_HUB_DISABLE_TELEMETRY"] == "1"  # pyright: ignore[reportOptionalSubscript]
+
+
+def test_create_doc_chunker_model_disables_huggingface_hub_telemetry(svc: CustomService):
+    model = create_doc_chunker_model(svc, "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU"})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars["HF_HUB_DISABLE_TELEMETRY"] == "1"  # pyright: ignore[reportOptionalSubscript]
+
+
+def test_loaded_bentoml_model_disables_telemetry(svc: CustomService):
+    model = svc.models["default"]["bentoml/example-summarization"]
+
+    assert isinstance(model.options, DockerOptions)
+    assert model.options.env_vars == {"BENTOML_DO_NOT_TRACK": "true", "HF_HUB_DISABLE_TELEMETRY": "1"}
+
+
 def test_create_doc_chunker_model_cpu_image(svc: CustomService) -> None:
     model = create_doc_chunker_model(svc, "172.20.0.0/16")
 
