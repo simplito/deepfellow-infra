@@ -195,7 +195,16 @@ stop() {
     echo "stop: could not list containers" >&2
     failed=1
   fi
-  docker network rm "$NETWORK" >/dev/null 2>&1 || true
+  # Infra creates "<DF_DOCKER_SUBNET>-isolated" for services without internet access (get_isolated_network_name).
+  # A leaked network takes one of the daemon's few address pools, so a leftover fails the stop.
+  local network
+  for network in "$NETWORK-isolated" "$NETWORK"; do
+    docker network rm "$network" >/dev/null 2>&1 || true
+    if docker network inspect "$network" >/dev/null 2>&1; then
+      echo "stop: could not remove network $network" >&2
+      failed=1
+    fi
+  done
 
   # Service containers write as root, so remove the storage from inside a container - the Infra image is already
   # local; busybox only when the Infra container never started.
