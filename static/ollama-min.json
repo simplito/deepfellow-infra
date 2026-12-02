@@ -261,6 +261,30 @@
             "context": 2048
         },
         {
+            "name": "antoniprzybylik/llama-pllum:70b",
+            "size": "141GB",
+            "hash": "44af87255635",
+            "context": 131072
+        },
+        {
+            "name": "antoniprzybylik/llama-pllum:8b",
+            "size": "16GB",
+            "hash": "3714486b7f3f",
+            "context": 131072
+        },
+        {
+            "name": "antoniprzybylik/pllum:12b",
+            "size": "25GB",
+            "hash": "e35667af71cf",
+            "context": 131072
+        },
+        {
+            "name": "antoniprzybylik/pllum:8x7b",
+            "size": "93GB",
+            "hash": "8e3962e2f742",
+            "context": 32768
+        },
+        {
             "name": "athene-v2",
             "size": "47GB",
             "hash": "d14346ed7d55",
@@ -331,60 +355,6 @@
             "size": "4.7GB",
             "hash": "66607904c165",
             "context": 32768
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf",
-            "size": "4.1GB",
-            "hash": "879e1d63bcee",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_L",
-            "size": "3.8GB",
-            "hash": "5e8e01232213",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_M",
-            "size": "3.5GB",
-            "hash": "ecd15e3c651a",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_S",
-            "size": "3.2GB",
-            "hash": "c62f4ea7f0ab",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q4_K_S",
-            "size": "4.1GB",
-            "hash": "879e1d63bcee",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q5_K_M",
-            "size": "5.1GB",
-            "hash": "6836c8a02d48",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q5_K_S",
-            "size": "5.0GB",
-            "hash": "0447b6b50d04",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q6_K",
-            "size": "5.9GB",
-            "hash": "2abe6573f5d8",
-            "context": 4096
-        },
-        {
-            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q8_0",
-            "size": "7.7GB",
-            "hash": "0a643509f9fb",
-            "context": 4096
         },
         {
             "name": "bonsai-2",
@@ -1647,6 +1617,18 @@
             "context": 131072
         },
         {
+            "name": "HammerAI/mythomax-l2",
+            "size": "7.9GB",
+            "hash": "bb07fb50cf6b",
+            "context": 4096
+        },
+        {
+            "name": "HammerAI/mythomax-l2:13b-q4_K_M",
+            "size": "7.9GB",
+            "hash": "bb07fb50cf6b",
+            "context": 4096
+        },
+        {
             "name": "hermes3",
             "size": "4.7GB",
             "hash": "4f6b83f30b62",
@@ -1675,6 +1657,30 @@
             "size": "4.7GB",
             "hash": "4f6b83f30b62",
             "context": 131072
+        },
+        {
+            "name": "inkling-2-mini",
+            "size": "19GB",
+            "hash": "6a6349e358df",
+            "context": 1048576
+        },
+        {
+            "name": "inkling-2-mini:26b-a5b",
+            "size": "19GB",
+            "hash": "6a6349e358df",
+            "context": 1048576
+        },
+        {
+            "name": "inkling-2-mini:26b-a5b-iq4_NL",
+            "size": "19GB",
+            "hash": "7a228e6f7e55",
+            "context": 1048576
+        },
+        {
+            "name": "inkling-2-mini:26b-a5b-nvfp4",
+            "size": "20GB",
+            "hash": "d183b1321cb5",
+            "context": 1048576
         },
         {
             "name": "internlm2",
@@ -1959,18 +1965,6 @@
             "modelfile": "FROM https://huggingface.co/mradermacher/Llama-PLLuM-8B-instruct-GGUF/resolve/main/Llama-PLLuM-8B-instruct.Q4_K_M.gguf",
             "hash": "",
             "context": null
-        },
-        {
-            "name": "antoniprzybylik/llama-pllum:70b",
-            "size": "141GB",
-            "hash": "44af87255635",
-            "context": 131072
-        },
-        {
-            "name": "antoniprzybylik/llama-pllum:8b",
-            "size": "16GB",
-            "hash": "3714486b7f3f",
-            "context": 131072
         },
         {
             "name": "llama-pro",
@@ -2283,6 +2277,12 @@
             "size": "14GB",
             "hash": "27bcbbf6d324",
             "context": 39936
+        },
+        {
+            "name": "mannix/jan-nano",
+            "size": "2.3GB",
+            "hash": "b48a8b54cc40",
+            "context": 40960
         },
         {
             "name": "marco-o1",
@@ -2613,24 +2613,6 @@
             "size": "19GB",
             "hash": "015fa21845be",
             "context": 131072
-        },
-        {
-            "name": "HammerAI/mythomax-l2",
-            "size": "7.9GB",
-            "hash": "bb07fb50cf6b",
-            "context": 4096
-        },
-        {
-            "name": "HammerAI/mythomax-l2:13b-q4_K_M",
-            "size": "7.9GB",
-            "hash": "bb07fb50cf6b",
-            "context": 4096
-        },
-        {
-            "name": "mannix/jan-nano",
-            "size": "2.3GB",
-            "hash": "b48a8b54cc40",
-            "context": 40960
         },
         {
             "name": "nemotron",
@@ -3353,18 +3335,6 @@
             "modelfile": "FROM https://huggingface.co/mradermacher/PLLuM-12B-instruct-GGUF/resolve/main/PLLuM-12B-instruct.Q8_0.gguf",
             "hash": "",
             "context": null
-        },
-        {
-            "name": "antoniprzybylik/pllum:12b",
-            "size": "25GB",
-            "hash": "e35667af71cf",
-            "context": 131072
-        },
-        {
-            "name": "antoniprzybylik/pllum:8x7b",
-            "size": "93GB",
-            "hash": "8e3962e2f742",
-            "context": 32768
         },
         {
             "name": "qwen",
@@ -4161,7 +4131,7 @@
         {
             "name": "SpeakLeash/bielik-1.5b-v3.0-instruct:Q8_0",
             "size": "1.7GB",
-            "hash": "db43c178a735",
+            "hash": "dc53e847f01b",
             "context": 8192
         },
         {
@@ -4197,8 +4167,62 @@
         {
             "name": "SpeakLeash/bielik-4.5b-v3.0-instruct:Q8_0",
             "size": "5.1GB",
-            "hash": "4c6ed09ba6be",
+            "hash": "818476f48b29",
             "context": 8192
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf",
+            "size": "4.1GB",
+            "hash": "879e1d63bcee",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_L",
+            "size": "3.8GB",
+            "hash": "5e8e01232213",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_M",
+            "size": "3.5GB",
+            "hash": "ecd15e3c651a",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q3_K_S",
+            "size": "3.2GB",
+            "hash": "c62f4ea7f0ab",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q4_K_S",
+            "size": "4.1GB",
+            "hash": "879e1d63bcee",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q5_K_M",
+            "size": "5.1GB",
+            "hash": "6836c8a02d48",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q5_K_S",
+            "size": "5.0GB",
+            "hash": "0447b6b50d04",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q6_K",
+            "size": "5.9GB",
+            "hash": "2abe6573f5d8",
+            "context": 4096
+        },
+        {
+            "name": "SpeakLeash/bielik-7b-instruct-v0.1-gguf:Q8_0",
+            "size": "7.7GB",
+            "hash": "0a643509f9fb",
+            "context": 4096
         },
         {
             "name": "sqlcoder",

@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Changed
 
 - `RELEASE.md`: when `main` moves during a release, the process stops instead of recreating the branch, and the tag goes on the release merge commit by its SHA.
+- Refreshed the Ollama, vLLM, SGLang and llama.cpp model lists.
 
 ### Fixed
 
