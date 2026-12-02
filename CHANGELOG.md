@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Models table shows the memory estimate of models that are not installed; the column tooltip explains it.
 - vLLM model option `healthcheck_start_period` (e.g. `1h`) sets how long a model may take to start; the install shows the startup phase and elapsed time.
 
+### Changed
+
+- `RELEASE.md`: when `main` moves during a release, the process stops instead of recreating the branch, and the tag goes on the release merge commit by its SHA.
+
 ### Fixed
 
 - Hugging Face models whose repository has an empty file (e.g. `__init__.py`) install without workarounds.
