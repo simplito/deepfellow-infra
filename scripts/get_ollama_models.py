@@ -267,10 +267,12 @@ def deduplicate_by_hash(entries: list[ModelEntry]) -> list[ModelEntry]:
     return no_hash + list(by_hash_no_colon.values()) + list(by_hash_with_colon.values())
 
 
-def parse_model_page(html: str, only_tags: list[str] | None) -> list[ModelEntry]:
-    """Parse the model's main page and return entries (hashes not yet populated)."""
-    prefix_re = re.search(r"<(.*?)x-test-model-namespace(.*?)>(.*?)<", html)
-    prefix = prefix_re.group(3) if prefix_re else None
+def parse_model_page(html: str, only_tags: list[str] | None, namespace: str | None = None) -> list[ModelEntry]:
+    """Parse the model's main page and return entries (hashes not yet populated).
+
+    The name is the pull command of the row ("antoniprzybylik/pllum:12b", "qwen:7b"), which keeps the namespace of
+    community models. A row without it falls back to the shown tag, prefixed with ``namespace`` when given.
+    """
     parts = html.split("group px-4 py-3")[1:]
     entries: list[ModelEntry] = []
     for part in parts:
@@ -278,10 +280,11 @@ def parse_model_page(html: str, only_tags: list[str] | None) -> list[ModelEntry]
         if not tag_m:
             continue
         col_spans = re.findall(r"<p[^>]*col-span-2[^>]*>(.*?)</p>", part, re.DOTALL)
-        name = tag_m.group(3).removesuffix(":latest")
-        if skip_suffixes(name):
+        command_m = re.search(r'class="command hidden"\s+value="([^"]+)"', part)
+        shown_name = f"{namespace + '/' if namespace else ''}{tag_m.group(3).strip()}"
+        full_name = (command_m.group(1).strip() if command_m else shown_name).removesuffix(":latest")
+        if skip_suffixes(full_name.rpartition("/")[2]):
             continue
-        full_name = f"{prefix + '/' if prefix else ''}{name}"
         if only_tags and full_name not in only_tags:
             continue
         entries.append(
@@ -397,7 +400,7 @@ async def fetch_model_tags(
             print(f"  {name} - failed: {exc}", file=sys.stderr)
             return category, name, []
     only_tags = pick_tags.get(name)
-    entries = parse_model_page(model_html, only_tags)
+    entries = parse_model_page(model_html, only_tags, name.rpartition("/")[0] or None)
     hash_map = parse_tags_hashes(tags_html)
     for entry in entries:
         entry["hash"] = hash_map.get(entry["name"], "")
@@ -447,7 +450,7 @@ async def fetch_extra_model(
         return category, model_path, await fill_sizes_from_manifests(session, semaphore, matched, use_cache)
 
     only_tags = pick_tags.get(model_path)
-    entries = parse_model_page(model_html, only_tags)
+    entries = parse_model_page(model_html, only_tags, model_path.rpartition("/")[0] or None)
     hash_map = parse_tags_hashes(tags_html)
     for entry in entries:
         entry["hash"] = hash_map.get(entry["name"], "")

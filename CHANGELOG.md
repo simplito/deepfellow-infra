@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Hugging Face models whose repository has an empty file (e.g. `__init__.py`) install without workarounds.
 - Large vLLM models that need several minutes to start (e.g. FlashInfer kernel tuning) no longer fail the install as unhealthy: Infra now waits up to 30 minutes by default, and fails at once with the container log if vLLM exits or stops logging for 10 minutes.
+- Community Ollama models in the catalogue (e.g. `SpeakLeash/bielik-7b-instruct-v0.1-gguf`) keep their namespace and hash, so they install under their real name.
 
 ## [0.41.0] - 2026-11-25
 
