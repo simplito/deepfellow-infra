@@ -603,6 +603,26 @@ def test_model_props_context_window_defaults_to_none() -> None:
     assert props.max_context_window is None
 
 
+def test_model_props_without_private_defaults_to_false() -> None:
+    """`private` is deprecated and optional, but still serialized so older mesh peers (which require it) accept the model."""
+    props = ModelProps.model_validate({"type": "llm"})
+
+    assert props.model_dump()["private"] is False
+
+
+def test_model_without_private_in_props_validates() -> None:
+    model = Model.model_validate({"id": "rid", "name": "model", "type": "llm", "props": {"type": "llm"}, "usage": 0})
+
+    assert model.props.model_dump()["private"] is False
+
+
+def test_model_props_schema_marks_private_deprecated_and_not_required() -> None:
+    schema = ModelProps.model_json_schema()
+
+    assert schema["properties"]["private"]["deprecated"] is True
+    assert "private" not in schema["required"]
+
+
 SYSTEMONE_DOC_EXAMPLE = {
     "model": "nimble",
     "state": "Our checkout has returned 500 errors since 9am.",

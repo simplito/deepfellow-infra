@@ -9,6 +9,7 @@ import json
 import random
 import time
 import uuid
+import warnings
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -364,7 +365,10 @@ class Endpoint[T]:
 
     def is_model_private(self, model: dict[RegistrationId, RegisteredModel[T]]) -> bool:
         """Return True only if every registration is private (a mixed local/cloud alias can reach the cloud)."""
-        return all(item.props.private for item in model.values())
+        # Reading the deprecated field warns; this read goes away together with the field in Stage 2.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return all(item.props.private for item in model.values())
 
     @staticmethod
     def sorted_registrations(model: dict[RegistrationId, RegisteredModel[T]]) -> list[RegisteredModel[T]]:

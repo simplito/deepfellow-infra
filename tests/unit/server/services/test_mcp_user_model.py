@@ -621,6 +621,25 @@ def _make_proxy_model(
     return CustomModel(id=custom_id, data=data)
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_add_user_model_loads_saved_private_value(svc: McpService, tmp_path: Path, private: bool) -> None:
+    model = _make_user_model()
+    model.data["private"] = private
+    with patch.object(svc, "_get_working_dir", return_value=tmp_path):
+        svc._add_custom_model("default", model)  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["my-server"].model_props.model_dump()["private"] is private
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_add_proxy_model_loads_saved_private_value(svc: McpService, private: bool) -> None:
+    model = _make_proxy_model()
+    model.data["private"] = private
+    svc._add_custom_model("default", model)  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["remote-mcp"].model_props.model_dump()["private"] is private
+
+
 def test_srv_mcp_proxy_model_valid() -> None:
     m = SrvMcpProxyModel(id="srv", name="Srv", server_url="https://example.com/mcp")
     assert m.transport == "streamable_http"

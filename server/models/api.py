@@ -521,7 +521,14 @@ class McpToolInfo(BaseModel):
 
 
 class ModelProps(BaseModel):
-    private: bool
+    # Deprecated, removed in the next release. The default is a concrete bool so older mesh peers (which require it) still accept the model.
+    private: Annotated[
+        bool,
+        Field(
+            deprecated="Controls nothing; will be removed in the next release.",
+            description="Deprecated. Does not affect routing, plugins or data flow.",
+        ),
+    ] = False
     type: str
     # For LLMs the registry overwrites this with the endpoints actually registered for the model, so services leave it empty.
     endpoints: list[str] = []

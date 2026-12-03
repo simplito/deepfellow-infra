@@ -56,6 +56,7 @@ from server.utils.core import (
     Utils,
     convert_size_to_bytes,
     is_own_cancellation,
+    with_legacy_key_carried_over,
 )
 from server.utils.exceptions import DockerImageAuthorizationError, DockerImageDoesNotExistError, still_loading_error
 from server.utils.hardware import GpuInfo, Hardware, HardwarePartInfo, NvidiaGpuInfo
@@ -1891,7 +1892,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         model = next((x for x in config.custom or [] if x.id == custom_model_id), None)
         if model is None:
             raise HTTPException(404, f"Custom model {custom_model_id} not found.")
-        new_data: dict[str, Any] = dict(options.spec)
+        new_data: dict[str, Any] = with_legacy_key_carried_over(model.data, dict(options.spec), "private", "private") or {}
         if _custom_model_serving_fields_changed(model.data, new_data):
             await self._validate_custom_model(new_data, instance, previous=model.data)
         if not new_data.get("size"):
