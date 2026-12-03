@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - open-websearch MCP installs the image published by its authors at `ghcr.io/aas-ee/open-web-search`. Existing installs switch to it when Infra restarts. An install with image version `v2.1.9` explicitly selected fails to load, as ghcr.io has no such tag: reinstall it with another version.
 - Service containers have built-in telemetry turned off where the image supports it.
 - Stable Diffusion no longer checks its public IP at startup.
+- The "Model is private" checkbox is removed from the custom and MCP add-model forms. Existing models keep their value, also when edited.
+
+### Deprecated
+
+- `props.private` in `GET /v1/models`, `GET /v1/models/{model_id}` and mesh model lists is deprecated and will be removed in the next release. It never controlled routing, plugins or where data goes. Infra still reports it; for a name with several registrations it is `true` only when every registration is private.
 
 ### Fixed
 

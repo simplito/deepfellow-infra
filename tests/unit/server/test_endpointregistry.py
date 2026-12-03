@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import time
+import warnings
 from collections.abc import AsyncGenerator, Sequence
 from types import SimpleNamespace
 from typing import Any, NamedTuple, cast
@@ -323,7 +324,7 @@ def test_get_models_alias_mixing_local_and_cloud_is_not_private():
 
     smart = next(m for m in ep.get_models() if m.id == "smart")
 
-    assert smart.props.private is False
+    assert smart.props.model_dump()["private"] is False
 
 
 def test_registry_get_model_reports_alias_of():
@@ -1506,6 +1507,17 @@ def test_list_models_returns_registered_model_entries():
 
     assert len(items) == 1
     assert items[0].name == "gpt-4"
+
+
+def test_get_models_does_not_emit_deprecation_warning_for_private():
+    ep = make_endpoint()
+    ep.add_model("gpt-4", make_props(private=True), SimpleEndpoint(on_request=AsyncMock()), "llm", RegistrationOptions(origin="local"))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        models = ep.get_models()
+
+    assert models[0].props.model_dump()["private"] is True
 
 
 def test_list_models_includes_capacity():

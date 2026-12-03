@@ -376,6 +376,28 @@ def _make_custom(custom_id: str = "uuid-1", model_id: str = "my-mcp", prefix: st
     )
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_add_custom_model_loads_saved_private_value(svc: McpService, private: bool) -> None:
+    custom = _make_custom()
+    custom.data["private"] = private
+    svc._add_custom_model("default", custom)  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["my-mcp"].model_props.model_dump()["private"] is private
+
+
+def test_add_custom_model_without_private_reports_private(svc: McpService) -> None:
+    svc._add_custom_model("default", _make_custom())  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["my-mcp"].model_props.model_dump()["private"] is True
+
+
+def test_get_custom_model_spec_has_no_private_field(svc: McpService) -> None:
+    spec = svc.get_custom_model_spec()
+
+    assert spec is not None
+    assert "private" not in {f.name for f in spec.fields}
+
+
 def test_add_custom_model_stores_model(svc: McpService) -> None:
     svc._add_custom_model("default", _make_custom())  # pyright: ignore[reportPrivateUsage]
 

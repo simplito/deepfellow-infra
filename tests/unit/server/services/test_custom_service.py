@@ -568,6 +568,52 @@ async def test_update_custom_model_persists_and_rebuilds_model(svc: CustomServic
     assert options.image == "test/updated:latest"
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_add_custom_model_loads_saved_private_value(svc: CustomService, private: bool) -> None:
+    """`private` is deprecated, but a definition saved with it must keep loading and keep reporting the saved value."""
+    svc._add_custom_model("default", CustomModel(id="cm-1", data={**_CUSTOM_MODEL_DATA, "private": private}))  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["my-custom"].model_props.model_dump()["private"] is private
+
+
+def test_add_custom_model_without_private_reports_private(svc: CustomService) -> None:
+    svc._add_custom_model("default", CustomModel(id="cm-1", data=dict(_CUSTOM_MODEL_DATA)))  # pyright: ignore[reportPrivateUsage]
+
+    assert svc.models["default"]["my-custom"].model_props.model_dump()["private"] is True
+
+
+def test_get_custom_model_spec_has_no_private_field(svc: CustomService) -> None:
+    spec = svc.get_custom_model_spec()
+
+    assert spec is not None
+    assert "private" not in {f.name for f in spec.fields}
+
+
+@pytest.mark.asyncio
+async def test_update_custom_model_without_private_keeps_saved_value(svc: CustomService) -> None:
+    model = CustomModel(id="cm-1", data={**_CUSTOM_MODEL_DATA, "private": False})
+    svc._add_custom_model("default", model)  # pyright: ignore[reportPrivateUsage]
+    svc.instances_info["default"].config.custom = [model]
+    svc.service_provider.save_service_config = AsyncMock()
+
+    await svc.update_custom_model("default", "cm-1", AddCustomModelIn(spec={**_CUSTOM_MODEL_DATA, "image": "test/updated:latest"}))
+
+    assert svc.instances_info["default"].config.custom[0].data["private"] is False
+    assert svc.models["default"]["my-custom"].model_props.model_dump()["private"] is False
+
+
+@pytest.mark.asyncio
+async def test_update_custom_model_with_explicit_private_overrides_saved_value(svc: CustomService) -> None:
+    model = CustomModel(id="cm-1", data={**_CUSTOM_MODEL_DATA, "private": False})
+    svc._add_custom_model("default", model)  # pyright: ignore[reportPrivateUsage]
+    svc.instances_info["default"].config.custom = [model]
+    svc.service_provider.save_service_config = AsyncMock()
+
+    await svc.update_custom_model("default", "cm-1", AddCustomModelIn(spec={**_CUSTOM_MODEL_DATA, "private": True}))
+
+    assert svc.instances_info["default"].config.custom[0].data["private"] is True
+
+
 @pytest.mark.asyncio
 async def test_update_custom_model_preserves_size_when_form_omits_it(svc: CustomService) -> None:
     model = CustomModel(id="cm-1", data=dict(_CUSTOM_MODEL_DATA))

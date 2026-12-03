@@ -721,7 +721,6 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
         return CustomModelSpecification(
             fields=[
                 CustomModelField(type="text", name="id", description="Model ID", placeholder="my-custom-model"),
-                CustomModelField(type="bool", name="private", description="Model is private", default="true"),
                 CustomModelField(
                     type="text",
                     name="default_prefix",
@@ -1297,7 +1296,6 @@ class McpService(Base2Service[InstalledInfo, DownloadedInfo]):
         docker_options = apply_image_version_override(model.options, image_version)
         return {
             "id": model_id,
-            "private": True,
             "default_prefix": model.default_prefix,
             "size": model.size,
             "image": docker_options.image,

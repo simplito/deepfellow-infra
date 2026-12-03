@@ -224,6 +224,22 @@ def test_try_parse_invalid_raises_api_error():
     assert exc_info.value.code == -32602
 
 
+def test_init_request_accepts_model_props_without_private() -> None:
+    """A future child that no longer sends the deprecated `private` must still be accepted by this parent."""
+    params = InitRequest.model_validate(
+        {
+            "auth": MESH_KEY,
+            "name": "sub",
+            "url": "http://sub",
+            "api_key": "key",
+            "models": [{"id": "rid", "name": "model", "type": "llm", "props": {"type": "llm"}, "usage": 0}],
+            "check_key": "ck",
+        }
+    )
+
+    assert params.models[0].props.model_dump()["private"] is False
+
+
 @pytest.mark.asyncio
 async def test_on_init_already_authorised_raises():
     server = make_server()
