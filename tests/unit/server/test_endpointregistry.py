@@ -2103,6 +2103,19 @@ def test_register_custom_endpoint_as_proxy_registers():
     assert reg.custom_endpoints.has_model("custom/path")
 
 
+def test_register_custom_endpoint_as_proxy_advertises_read_timeout_in_props():
+    reg = make_registry()
+    props = make_props(type="custom")
+    opts = ProxyOptions(url="http://example.com/custom", read_timeout_seconds=7200)
+
+    reg.register_custom_endpoint_as_proxy("custom/path", props, opts, None)
+
+    registered = reg.custom_endpoints.get_model("custom/path")
+    assert registered is not None
+    assert registered.props.proxy_timeout_seconds == 7200
+    assert props.proxy_timeout_seconds is None
+
+
 def test_unregister_custom_endpoint_removes():
     reg = make_registry()
 
@@ -2184,6 +2197,25 @@ def test_update_models_registers_new_models():
         reg.update_models([], [new_model], "http://api.example.com/", "mykey")
 
     assert mock_register.call_count == 1
+
+
+def test_update_models_passes_peer_proxy_timeout_on_to_the_next_hop():
+    peer = make_registry()
+    peer.register_custom_endpoint_as_proxy(
+        "doc_chunker",
+        make_props(type="custom"),
+        ProxyOptions(url="http://chunker:8000", read_timeout_seconds=7200),
+        RegistrationOptions(origin="local", id="chunker-id"),
+    )
+    reg = make_registry()
+    reg.config.standard_proxy_timeout_seconds = 600
+    peer_models = [Model.model_validate_json(model.model_dump_json()) for model in peer.list_models()]
+
+    reg.update_models([], peer_models, "http://peer.example.com/", "peer-key")
+
+    registered = reg.custom_endpoints.get_model("doc_chunker")
+    assert registered is not None
+    assert registered.props.proxy_timeout_seconds == 7200
 
 
 def test_update_models_removes_old_models():
@@ -2551,6 +2583,20 @@ def test_register_proxy_custom_uses_configured_standard_proxy_timeout():
 
     registered_options = mock_register.call_args.kwargs["options"]
     assert registered_options.read_timeout_seconds == 1800
+
+
+def test_register_proxy_custom_uses_peer_proxy_timeout_from_props():
+    reg = make_registry()
+    reg.config.standard_proxy_timeout_seconds = 600
+    props = make_props(type="custom").model_copy(update={"proxy_timeout_seconds": 7200})
+
+    with patch.object(reg, "register_custom_endpoint_as_proxy") as mock_register:
+        reg._register_proxy(  # pyright: ignore[reportPrivateUsage]
+            "custom/url", "custom", props, "http://example.com/", "key", RegistrationOptions(origin="http://example.com/")
+        )
+
+    registered_options = mock_register.call_args.kwargs["options"]
+    assert registered_options.read_timeout_seconds == 7200
 
 
 def test_register_proxy_custom_forwards_full_path():
