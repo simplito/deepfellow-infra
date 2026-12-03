@@ -42,9 +42,9 @@ from server.services.base2_service import (
     InstallingModel,
     InstanceConfig,
     ModelConfig,
-    restoring_saved_install,
+    installing_with_default_isolation,
 )
-from server.services.base_service import BaseService
+from server.services.base_service import BaseService, restoring_saved_install
 from server.utils.core import PromiseWithProgress, Stream, StreamChunk, StreamChunkProgress
 from server.utils.exceptions import LOADING_RETRY_AFTER_SECONDS, DockerImageAuthorizationError, DockerImageDoesNotExistError
 from server.utils.hardware import NvidiaGpuInfo
@@ -347,6 +347,7 @@ async def test_validate_docker_image_version_raises_when_tag_unavailable(base_sv
         await base_svc.validate_docker_image_version("v9.9", "gpu")
 
     assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Docker image tag 'v9.9' is not available for this service. Choose another version."
 
 
 @pytest.mark.asyncio
@@ -413,6 +414,30 @@ async def test_validate_docker_image_version_raises_when_tag_exists_check_return
         await base_svc.validate_docker_image_version("v9.9", "gpu")
 
     assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Docker image tag 'v9.9' is not available in ollama/ollama. Choose another version."
+
+
+@pytest.mark.asyncio
+async def test_validate_docker_image_version_tells_to_reinstall_when_restoring_saved_install(base_svc: _BaseImpl) -> None:
+    mock_client = MagicMock()
+    mock_client.tag_exists = AsyncMock(return_value=False)
+    token = restoring_saved_install.set(True)
+    try:
+        with (
+            patch.object(base_svc, "get_docker_tags", AsyncMock(return_value=["v2.0"])),
+            patch.object(base_svc, "get_docker_image_repo", return_value="ollama/ollama"),
+            patch("server.services.base_service.registry_for", return_value=mock_client),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await base_svc.validate_docker_image_version("v9.9", "gpu")
+    finally:
+        restoring_saved_install.reset(token)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == (
+        "Docker image tag 'v9.9' is not available in ollama/ollama. The saved install selects a version that is not published "
+        "there (e.g. after the default image moved to another registry); reinstall it with another version."
+    )
 
 
 @pytest.mark.asyncio
@@ -5356,6 +5381,34 @@ async def test_install_that_took_the_isolation_default_is_not_blocked_by_isolati
         await result.wait()
 
     service_provider.add_warning.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("spec", "saved", "expected"),
+    [
+        ({}, False, (False, True)),
+        ({"container_internet_access": True}, False, (False, False)),
+        ({"container_internet_access": True}, True, (True, False)),
+    ],
+)
+@pytest.mark.asyncio
+async def test_install_instance_marks_only_a_saved_install_as_restoring(
+    base2_svc: _Base2Impl, base2_deps: dict[str, Any], spec: dict[str, Any], saved: bool, expected: tuple[bool, bool]
+) -> None:
+    base2_deps["service_provider"].save_service_config = AsyncMock()
+    seen: list[tuple[bool, bool]] = []
+
+    async def install(*_args: Any) -> Any:
+        seen.append((restoring_saved_install.get(), installing_with_default_isolation.get()))
+        return PromiseWithProgress(value={})
+
+    instance_config = InstanceConfig(options=InstallServiceIn(spec=spec)) if saved else None
+    with patch.object(base2_svc, "_install_instance", new=AsyncMock(side_effect=install)):
+        result = await base2_svc.install_instance("default", InstallServiceIn(spec=spec), instance_config)
+        await result.wait()
+
+    assert seen == [expected]
+    assert (restoring_saved_install.get(), installing_with_default_isolation.get()) == (False, False)
 
 
 @pytest.mark.asyncio

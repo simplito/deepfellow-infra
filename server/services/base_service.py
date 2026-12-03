@@ -5,6 +5,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from fastapi import HTTPException
@@ -35,6 +36,9 @@ from server.serviceprovider import ServiceRawConfig
 from server.utils.core import PromiseWithProgress, StreamChunk
 from server.utils.logger import logger
 from server.utils.registry_client import RegistryUnavailableError, image_without_registry_prefix, registry_for
+
+# True while a saved install is restored: its options were accepted before, so checks must not block it for the same reasons.
+restoring_saved_install: ContextVar[bool] = ContextVar("restoring_saved_install", default=False)
 
 
 class BaseService(ABC):
@@ -337,7 +341,14 @@ class BaseService(ABC):
             except RegistryUnavailableError:
                 logger.warning("Skipping docker image tag existence check for %r: registry unavailable", image_version)
                 return
-        raise HTTPException(400, f"Docker image tag '{image_version}' is not available for this service")
+        where = f" in {docker_image}" if docker_image else " for this service"
+        hint = (
+            " The saved install selects a version that is not published there (e.g. after the default image moved to "
+            "another registry); reinstall it with another version."
+            if restoring_saved_install.get()
+            else " Choose another version."
+        )
+        raise HTTPException(400, f"Docker image tag '{image_version}' is not available{where}.{hint}")
 
     @abstractmethod
     async def get_docker_logs(self, instance: str, model_id: str | None) -> str:
