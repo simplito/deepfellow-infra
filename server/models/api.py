@@ -533,6 +533,9 @@ class ModelProps(BaseModel):
     # `None` means the capability is unknown/not yet resolved for this backend; `True`/`False` means resolved.
     supports_vision: bool | None = None
     supports_audio: bool | None = None
+    # Idle read timeout of the custom-endpoint proxy serving this model; a mesh peer proxying to this node
+    # applies it instead of its own `standard_proxy_timeout_seconds`. `None` when no such proxy serves it.
+    proxy_timeout_seconds: Annotated[int, Field(gt=0)] | None = None
 
 
 type ModelType = Literal["llm", "embedding", "tts", "stt", "rerank", "txt2img", "decision", "mcp", "custom"]

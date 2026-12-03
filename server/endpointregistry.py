@@ -1235,6 +1235,8 @@ class EndpointRegistry:
         registration_options: RegistrationOptions | None,
     ) -> RegistrationId:
         """Register custom endpoint as a proxy."""
+        # Advertised to mesh peers so a proxy to this node gets the same idle timeout as the local one.
+        props = props.model_copy(update={"proxy_timeout_seconds": options.read_timeout_seconds})
 
         def get_sub_path(request: Request) -> str:
             if options.forward_full_path:
@@ -1634,7 +1636,7 @@ class EndpointRegistry:
                     url=urljoin(url, "custom"),
                     headers={"Authorization": f"Bearer {api_key}"}
                     | ({ROUTE_HEADER: registration_options.id} if registration_options and registration_options.id else {}),
-                    read_timeout_seconds=self.config.standard_proxy_timeout_seconds,
+                    read_timeout_seconds=props.proxy_timeout_seconds or self.config.standard_proxy_timeout_seconds,
                     forward_full_path=True,
                 ),
                 registration_options=registration_options,
