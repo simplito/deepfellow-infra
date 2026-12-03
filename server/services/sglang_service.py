@@ -88,6 +88,14 @@ from server.utils.tokenizer_archive import tokenizer_from_dir
 # registry is a cross-encoder, which accepts (and defaults to) it.
 _QWEN3_RERANKER_HINT = "qwen3"
 
+# Generative Qwen3 rerankers score a prompt-formatted query/document pair; without this chat template
+# SGLang feeds raw text and every document gets the same score. Copied from SGLang's
+# examples/chat_template/qwen3_reranker.jinja (v0.5.23). The image carries it too (under
+# /sgl-workspace/sglang/examples/chat_template/), but that path depends on the image version, which
+# the user can change, so Infra ships its own copy.
+_QWEN3_RERANKER_TEMPLATE_SRC = Path(__file__).parent / "sglang_templates" / "qwen3_reranker.jinja"
+_QWEN3_RERANKER_TEMPLATE_NAME = "qwen3_reranker.jinja"
+
 # hf_id substring -> `--reasoning-parser` value. Order matters: more specific patterns first.
 # Only covers families we can identify with confidence; unmatched models get no reasoning parser,
 # which preserves today's behavior (raw <think> tags in the response) rather than guessing wrong.
@@ -941,6 +949,18 @@ class SglangService(Base2Service[InstalledInfo, DownloadedInfo]):
             return model.is_generative_reranker
         return cls._is_qwen3_reranker(model.hf_id)
 
+    @classmethod
+    def _needs_qwen3_reranker_template(cls, model: SglangModel) -> bool:
+        """Return whether `model` is a generative Qwen3 reranker that must be launched with the Qwen3 chat template."""
+        return model.model_type == "reranker" and cls._is_generative_reranker(model) and cls._is_qwen3_reranker(model.hf_id)
+
+    @classmethod
+    def _chat_template_args(cls, docker_model_path: Path, model: SglangModel, opts: SglangModelOptions) -> list[str]:
+        """Return `--chat-template` args for models that need one, unless the user supplied their own."""
+        if "--chat-template" in opts.extra_args or not cls._needs_qwen3_reranker_template(model):
+            return []
+        return ["--chat-template", f"{docker_model_path}/.cache/{_QWEN3_RERANKER_TEMPLATE_NAME}"]
+
     @staticmethod
     def _is_rerank_or_embedding_hf_id(hf_id: str) -> bool:
         """Return whether `hf_id` names a reranker or embedding model, by naming convention.
@@ -1021,6 +1041,8 @@ class SglangService(Base2Service[InstalledInfo, DownloadedInfo]):
             # prefix-cache reuse it gives up barely matters for one-off rerank requests anyway.
             # See https://github.com/sgl-project/sglang/issues/8741.
             cmd.append("--disable-radix-cache")
+
+        cmd.extend(self._chat_template_args(docker_model_path, model, opts))
 
         if model.model_type == "llm":
             if "--reasoning-parser" not in opts.extra_args and (reasoning_parser := self._detect_reasoning_parser(model.hf_id)):
@@ -1187,6 +1209,8 @@ class SglangService(Base2Service[InstalledInfo, DownloadedInfo]):
                 docker_model_path = Path(self.hugging_face_cache_path) / "hub" / model_id_fixed
                 model_cache_dir = model_dir / ".cache"
                 model_cache_dir.mkdir(parents=True, exist_ok=True)
+                if self._needs_qwen3_reranker_template(model):
+                    shutil.copyfile(_QWEN3_RERANKER_TEMPLATE_SRC, model_cache_dir / _QWEN3_RERANKER_TEMPLATE_NAME)
                 volumes = [
                     f"{local_model_path}:{docker_model_path}",
                     f"{model_cache_dir}:{docker_model_path}/.cache",

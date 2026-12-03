@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from server.docker import ContainerStatus
 from server.models.models import InstallModelIn, ListModelsFilters, UninstallModelIn
 from server.models.services import GpuStats, InstallServiceIn, UninstallServiceIn
+from server.services import sglang_service
 from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
 from server.services.model_catalog_refresh import huggingface_refresh_guard
 from server.services.sglang_service import (
@@ -3133,3 +3134,79 @@ async def test_install_model_embedding_serves_tokenizer_from_model_dir(
     tokenizer = gpu_deps["endpoint_registry"].register_embeddings_as_proxy.call_args.kwargs["tokenizer"]
     archive = await tokenizer()
     assert zipfile.ZipFile(io.BytesIO(archive)).namelist() == ["tokenizer.json", "tokenizer_config.json"]
+
+
+def _command_for(svc: SglangService, tmp_path: Path, model: SglangModel, extra_args: dict[str, str]) -> list[str]:
+    opts = SglangModelOptions.model_construct(extra_args=extra_args)
+    return svc._build_sglang_command(  # pyright: ignore[reportPrivateUsage]
+        docker_model_path=tmp_path / "model",
+        model_id=model.hf_id,
+        model=model,
+        opts=opts,
+        quantization=None,
+        gpu_memory_utilization=None,
+        max_model_length=None,
+    )
+
+
+def test_build_sglang_command_adds_chat_template_for_generative_qwen3_reranker(svc: SglangService, tmp_path: Path) -> None:
+    model = SglangModel(hf_id="Qwen/Qwen3-Reranker-0.6B", size="1GB", model_type="reranker", is_generative_reranker=True)
+
+    cmd = _command_for(svc, tmp_path, model, {})
+
+    assert cmd[cmd.index("--chat-template") + 1] == f"{tmp_path / 'model'}/.cache/qwen3_reranker.jinja"
+
+
+def test_build_sglang_command_keeps_user_chat_template(svc: SglangService, tmp_path: Path) -> None:
+    model = SglangModel(hf_id="Qwen/Qwen3-Reranker-0.6B", size="1GB", model_type="reranker", is_generative_reranker=True)
+
+    cmd = _command_for(svc, tmp_path, model, {"--chat-template": "/x.jinja"})
+
+    assert cmd.count("--chat-template") == 1
+    assert cmd[cmd.index("--chat-template") + 1] == "/x.jinja"
+
+
+def test_build_sglang_command_no_chat_template_for_other_rerankers(svc: SglangService, tmp_path: Path) -> None:
+    gemma = SglangModel(hf_id="BAAI/bge-reranker-v2-gemma", size="1GB", model_type="reranker", is_generative_reranker=True)
+    seq_cls = SglangModel(hf_id="tomaarsen/Qwen3-Reranker-0.6B-seq-cls", size="1GB", model_type="reranker", is_generative_reranker=False)
+
+    assert "--chat-template" not in _command_for(svc, tmp_path, gemma, {})
+    assert "--chat-template" not in _command_for(svc, tmp_path, seq_cls, {})
+
+
+def _installed_cache_dirs_and_command(gpu_deps: dict[str, Any]) -> tuple[Path, str, list[str]]:
+    """Return the host `.cache` dir, its path in the container, and the SGLang command of the last install."""
+    docker_options = gpu_deps["docker_service"].install_and_run_docker.call_args.args[0]
+    host_dir, container_dir = next(v for v in docker_options.volumes if v.endswith("/.cache")).split(":")
+    return Path(host_dir), container_dir, docker_options.command
+
+
+@pytest.mark.asyncio
+async def test_install_model_generative_qwen3_reranker_copies_chat_template(
+    svc: SglangService, gpu_deps: dict[str, Any], tmp_path: Path
+) -> None:
+    _setup_install_mocks(svc, gpu_deps)
+    reranker_id = "Qwen/Qwen3-Reranker-0.6B"
+    svc.models["default"][reranker_id] = SglangModel(hf_id=reranker_id, size="1GB", model_type="reranker", is_generative_reranker=True)
+
+    with patch.object(svc, "_get_working_dir", return_value=tmp_path / "work"):  # pyright: ignore[reportPrivateUsage]
+        await _install_sglang(svc, reranker_id, tmp_path)
+
+    cache_dir, container_cache_dir, command = _installed_cache_dirs_and_command(gpu_deps)
+    source = Path(sglang_service.__file__).parent / "sglang_templates" / "qwen3_reranker.jinja"
+    assert (cache_dir / "qwen3_reranker.jinja").read_text() == source.read_text()
+    assert command[command.index("--chat-template") + 1] == f"{container_cache_dir}/qwen3_reranker.jinja"
+
+
+@pytest.mark.asyncio
+async def test_install_model_other_reranker_gets_no_chat_template(svc: SglangService, gpu_deps: dict[str, Any], tmp_path: Path) -> None:
+    _setup_install_mocks(svc, gpu_deps)
+    reranker_id = "BAAI/bge-reranker-v2-gemma"
+    svc.models["default"][reranker_id] = SglangModel(hf_id=reranker_id, size="1GB", model_type="reranker", is_generative_reranker=True)
+
+    with patch.object(svc, "_get_working_dir", return_value=tmp_path / "work"):  # pyright: ignore[reportPrivateUsage]
+        await _install_sglang(svc, reranker_id, tmp_path)
+
+    cache_dir, _, command = _installed_cache_dirs_and_command(gpu_deps)
+    assert not (cache_dir / "qwen3_reranker.jinja").exists()
+    assert "--chat-template" not in command

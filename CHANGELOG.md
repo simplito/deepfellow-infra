@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - Mesh proxies of custom endpoints (e.g. doc-chunker) use the model's proxy timeout instead of the standard one.
+- Qwen3-Reranker on SGLang gives different scores to relevant and irrelevant documents (it now starts with the Qwen3 reranker chat template).
 
 ## [0.42.0] - 2026-12-02
 
