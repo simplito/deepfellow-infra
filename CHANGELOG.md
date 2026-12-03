@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Service containers have built-in telemetry turned off where the image supports it.
+- Stable Diffusion no longer checks its public IP at startup.
+
 ### Fixed
 
 - Mesh proxies of custom endpoints (e.g. doc-chunker) use the model's proxy timeout instead of the standard one.

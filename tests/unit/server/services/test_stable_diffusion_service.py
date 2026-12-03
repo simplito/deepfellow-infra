@@ -1142,6 +1142,36 @@ async def test_install_instance_uses_container_name_override_when_given(svc: Sta
 
 
 @pytest.mark.asyncio
+@patch("server.services.stable_diffusion_service.platform.system", return_value="Linux")
+@patch.object(StableDiffusionService, "update_config", new_callable=AsyncMock)
+@patch.object(StableDiffusionService, "get_specified_hardware_parts", return_value=[])
+@patch.object(StableDiffusionService, "_verify_docker_image", new_callable=AsyncMock)
+@patch.object(StableDiffusionService, "_download_image_or_set_progress", new_callable=AsyncMock)
+async def test_install_instance_binds_all_interfaces_without_listen_flag(
+    mock_download_image_or_set_progress: AsyncMock,
+    mock_verify_docker_image: AsyncMock,
+    mock_get_specified_hardware_parts: MagicMock,
+    mock_update_config: AsyncMock,
+    mock_system: MagicMock,
+    svc: StableDiffusionService,
+    deps: dict[str, Any],
+):
+    deps["docker_service"].get_docker_subnet.return_value = None
+    deps["docker_service"].get_docker_container_name.return_value = "df-stable-diffusion"
+    deps["docker_service"].install_and_run_docker = AsyncMock(return_value=(7860, True, False))
+    deps["docker_service"].get_container_host.return_value = "localhost"
+    deps["docker_service"].get_container_port.return_value = 7860
+    deps["docker_service"].get_user_for_docker = AsyncMock(return_value=None)
+
+    promise = await svc._install_instance("default", InstallServiceIn(spec={"hardware": False}))  # pyright: ignore[reportPrivateUsage]
+    await promise.wait()
+
+    command = deps["docker_service"].install_and_run_docker.call_args.args[0].command
+    assert "--server-name 0.0.0.0" in command
+    assert "--listen" not in command
+
+
+@pytest.mark.asyncio
 async def test_install_instance_falls_back_to_generated_container_name(svc: StableDiffusionService, deps: dict[str, Any]) -> None:
     deps["docker_service"].get_docker_subnet.return_value = None
     deps["docker_service"].get_docker_container_name.return_value = "df-stable-diffusion"

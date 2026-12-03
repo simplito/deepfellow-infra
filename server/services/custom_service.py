@@ -904,6 +904,7 @@ def create_bge_m3_model(custom_service: CustomService, subnet: str | None) -> Sr
                 "DF_BGE_M3_NUM_WORKERS": model_fields.get("num_workers", 4),
                 "DF_BGE_M3_QUEUE_MAX": model_fields.get("queue_max", 100000),
                 "DF_BGE_M3_SHUTDOWN_TIMEOUT": model_fields.get("shutdown_timeout", 30),
+                "HF_HUB_DISABLE_TELEMETRY": "1",
             },
             healthcheck={
                 "test": "wget -q --spider http://localhost:8070/health",
@@ -1045,6 +1046,7 @@ def create_gliner_model(custom_service: CustomService, subnet: str | None) -> Sr
             restart="unless-stopped",
             hardware=hardware_parts,
             subnet=subnet,
+            env_vars={"HF_HUB_DISABLE_TELEMETRY": "1"},
             healthcheck={
                 "test": "wget -q --spider http://localhost:8000/health",
                 "interval": "30s",
@@ -1304,6 +1306,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
                 "PICTURE_DESCRIPTION_CONCURRENCY": model_fields.get("picture_description_concurrency", 4),
                 "AUDIO_STT_MAX_TIME": model_fields.get("audio_stt_max_time", "600"),
                 "AUDIO_SILENCE_THRESHOLD": model_fields.get("audio_silence_threshold", "2"),
+                "HF_HUB_DISABLE_TELEMETRY": "1",
             },
             healthcheck={
                 "test": "wget -q --spider http://localhost:8000/health",
@@ -1341,7 +1344,7 @@ _const = CustomConst(
                 container_name=custom_service.docker_service.get_docker_container_name("bentoml"),
                 image="hub.simplito.com/deepfellow/bentomlexample:1.0.1",
                 command="serve",
-                env_vars={},
+                env_vars={"BENTOML_DO_NOT_TRACK": "true", "HF_HUB_DISABLE_TELEMETRY": "1"},
                 subnet=subnet,
             ),
             description="BentoML example to create text summarization.",

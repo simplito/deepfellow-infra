@@ -300,7 +300,12 @@ class RerankService(Base2Service[InstalledInfo, DownloadedInfo]):
             name = f"{self.get_service_id(instance)}"
             # USER is set because torch's inductor cache falls back to getpass.getuser(), which raises
             # `KeyError: getpwuid(): uid not found` for a uid with no passwd entry in the image.
-            envs = {"HF_HOME": self.hugging_face_cache_path, "USER": "deepfellow", "HOME": self.hugging_face_cache_path}
+            envs = {
+                "HF_HOME": self.hugging_face_cache_path,
+                "USER": "deepfellow",
+                "HOME": self.hugging_face_cache_path,
+                "HF_HUB_DISABLE_TELEMETRY": "1",
+            }
             if not parsed_options.container_internet_access:
                 envs["HF_HUB_OFFLINE"] = "1"  # models are downloaded by Infra into the mounted cache
             if parsed_options.keep_alive is not None:
