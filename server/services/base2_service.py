@@ -47,7 +47,7 @@ from server.models.services import (
     UninstallServiceIn,
 )
 from server.serviceprovider import ServiceProvider, ServiceRawConfig
-from server.services.base_service import BaseService
+from server.services.base_service import BaseService, restoring_saved_install
 from server.utils.core import (
     PromiseWithProgress,
     Stream,
@@ -425,9 +425,8 @@ def parse_container_internet_access(spec: Mapping[str, Any] | None) -> bool:
 # to notice or recover.
 _INSTANCE_INSTALL_STATUS_WAIT_TIMEOUT_SECONDS = 30
 
-# True while a saved install is restored, or an install that took the default isolation: isolation warnings must not block it
-# (see `_verify_container_isolation`).
-restoring_saved_install: contextvars.ContextVar[bool] = contextvars.ContextVar("restoring_saved_install", default=False)
+# True while an install that took the default isolation runs: isolation warnings must not block it (see `_verify_container_isolation`).
+installing_with_default_isolation: contextvars.ContextVar[bool] = contextvars.ContextVar("installing_with_default_isolation", default=False)
 # Collects the isolation warnings of a restore (see `_collecting_isolation_notes`): they can only be recorded once the install
 # succeeded, because that success dismisses every warning of the instance.
 restore_isolation_notes: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("restore_isolation_notes", default=None)
@@ -1373,7 +1372,8 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             self.instances_info[instance].installing = None
             self._record_warning_in_background(f"Service instance '{instance}' failed to install: {e}", instance=instance)
 
-        restore_token = restoring_saved_install.set(instance_config is not None or not chose_internet_access)
+        restore_token = restoring_saved_install.set(instance_config is not None)
+        default_isolation_token = installing_with_default_isolation.set(not chose_internet_access)
         try:
             with self._collecting_isolation_notes() as isolation_notes:
                 promise = await self._install_instance(instance, options, instance_config.container_name if instance_config else None)
@@ -1382,6 +1382,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
             reservation.reject(e)
             raise
         finally:
+            installing_with_default_isolation.reset(default_isolation_token)
             restoring_saved_install.reset(restore_token)
 
         return reservation.resolve(promise, func, on_error)
@@ -2439,7 +2440,7 @@ class Base2Service(Generic[InstalledInfoType, DownloadInfoType], BaseService):  
         warnings = await self.docker_service.get_isolation_warnings()
         if not warnings:
             return
-        if restoring_saved_install.get():
+        if restoring_saved_install.get() or installing_with_default_isolation.get():
             if (notes := restore_isolation_notes.get()) is not None:
                 notes.extend(warnings)
             else:

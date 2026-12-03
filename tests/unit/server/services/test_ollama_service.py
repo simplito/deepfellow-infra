@@ -18,7 +18,8 @@ from pydantic import ValidationError
 from server.docker import DockerOptions
 from server.models.models import InstallModelIn, ListModelsFilters, UninstallModelIn
 from server.models.services import InstallServiceIn, UninstallServiceIn
-from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig, restoring_saved_install
+from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
+from server.services.base_service import restoring_saved_install
 from server.services.ollama_service import (
     DownloadedInfo,
     InstalledInfo,

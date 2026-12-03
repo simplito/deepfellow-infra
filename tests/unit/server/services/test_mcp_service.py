@@ -213,7 +213,7 @@ def test_loaded_open_websearch_model_has_docker_tags_field(svc: McpService) -> N
 
     field = next(f for f in model.model_spec.fields if f.name == "image_version")
     assert field.type == "docker-tags"
-    assert field.docker_image == "hub.simplito.com/deepfellow/open-websearch"
+    assert field.docker_image == "ghcr.io/aas-ee/open-web-search"
     assert field.depends_on is None
 
 
@@ -272,7 +272,7 @@ def test_attach_docker_tags_field_is_idempotent(svc: McpService) -> None:
 
 
 def test_get_docker_image_repo_for_model_open_websearch(svc: McpService) -> None:
-    assert svc.get_docker_image_repo_for_model("open-websearch", None) == "hub.simplito.com/deepfellow/open-websearch"
+    assert svc.get_docker_image_repo_for_model("open-websearch", None) == "ghcr.io/aas-ee/open-web-search"
 
 
 def test_get_docker_image_repo_for_model_unknown_returns_none(svc: McpService) -> None:
@@ -305,13 +305,13 @@ def test_get_default_docker_tag_for_model_unknown_returns_none(svc: McpService) 
 @pytest.mark.asyncio
 async def test_get_docker_tags_for_model_fetches_from_registry(svc: McpService) -> None:
     client = MagicMock()
-    client.get_tags = AsyncMock(return_value=["v2.1.9", "v2.1.8"])
+    client.get_tags = AsyncMock(return_value=["v2.2.0", "v2.1.11"])
     with patch("server.services.mcp_service.registry_for", return_value=client) as mock_registry_for:
         tags = await svc.get_docker_tags_for_model("open-websearch", None)
 
-    mock_registry_for.assert_called_once_with("hub.simplito.com/deepfellow/open-websearch")
-    client.get_tags.assert_called_once_with("deepfellow/open-websearch")
-    assert tags == ["v2.1.9", "v2.1.8"]
+    mock_registry_for.assert_called_once_with("ghcr.io/aas-ee/open-web-search")
+    client.get_tags.assert_called_once_with("aas-ee/open-web-search")
+    assert tags == ["v2.2.0", "v2.1.11"]
 
 
 @pytest.mark.asyncio
@@ -1037,7 +1037,7 @@ async def test_install_model_platform_start_failure_with_ignored_warnings_propag
 ) -> None:
     svc.instances_info["default"].installed = InstalledInfo(models={}, options=InstallServiceIn(spec={}))
     model_id = "open-websearch"
-    image = "hub.simplito.com/deepfellow/open-websearch:v1.2.0"
+    image = "ghcr.io/aas-ee/open-web-search:v1.2.0"
     mismatch = (
         f"The docker image {image} is not compatible with the current system, platform mismatch, linux/arm64/v8 not in [linux/amd64]."
     )
@@ -1282,12 +1282,12 @@ async def test_install_model_applies_selected_image_version(svc: McpService, dep
         )
         await promise.wait()
 
-    mock_verify.assert_called_once_with("hub.simplito.com/deepfellow/open-websearch:v2.1.8", False)
+    mock_verify.assert_called_once_with("ghcr.io/aas-ee/open-web-search:v2.1.8", False)
     info = svc.get_instance_installed_info("default")
-    assert info.models[model_id].docker_options.image == "hub.simplito.com/deepfellow/open-websearch:v2.1.8"  # pyright: ignore[reportOptionalMemberAccess]
-    assert svc.models_downloaded[model_id].image == "hub.simplito.com/deepfellow/open-websearch:v2.1.8"
+    assert info.models[model_id].docker_options.image == "ghcr.io/aas-ee/open-web-search:v2.1.8"  # pyright: ignore[reportOptionalMemberAccess]
+    assert svc.models_downloaded[model_id].image == "ghcr.io/aas-ee/open-web-search:v2.1.8"
     # The model's own default image is untouched for subsequent installs.
-    assert svc.models["default"]["open-websearch"].options.image == "hub.simplito.com/deepfellow/open-websearch:v2.2.0"  # pyright: ignore[reportOptionalMemberAccess]
+    assert svc.models["default"]["open-websearch"].options.image == "ghcr.io/aas-ee/open-web-search:v2.2.0"  # pyright: ignore[reportOptionalMemberAccess]
 
 
 @pytest.mark.asyncio
@@ -3456,7 +3456,7 @@ async def test_get_duplicate_spec_catalog_model_synthesizes_from_live_model(svc:
     assert spec["id"] == "open-websearch"
     assert spec["default_prefix"] == "open-websearch"
     assert spec["size"] == "507MB"
-    assert spec["image"] == "hub.simplito.com/deepfellow/open-websearch:v2.2.0"
+    assert spec["image"] == "ghcr.io/aas-ee/open-web-search:v2.2.0"
     assert spec["image_port"] == 3000
     assert spec["description"] == "Multi-engine customizable web search with no API key required."
     assert spec["repository_url"] == "https://github.com/aas-ee/open-websearch"
@@ -3518,7 +3518,7 @@ async def test_get_duplicate_spec_preserves_selected_image_version(svc: McpServi
 
     spec = await svc.get_duplicate_spec("default", "open-websearch")
 
-    assert spec["image"] == "hub.simplito.com/deepfellow/open-websearch:v2.1.5"
+    assert spec["image"] == "ghcr.io/aas-ee/open-web-search:v2.1.5"
 
 
 @pytest.mark.asyncio
