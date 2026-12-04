@@ -4700,6 +4700,10 @@ def _existing_network(*, internal: bool) -> MagicMock:
     return network
 
 
+_IPV6_GATEWAY_MODE_REJECTION = "failed to parse com.docker.network.bridge.gateway_mode_ipv6 value: isolated (unknown gateway mode isolated)"
+_ADDRESS_POOLS_EXHAUSTED = "all predefined address pools have been fully subnetted"
+
+
 @pytest.mark.asyncio
 async def test_ensure_isolated_network_creates_internal_network_and_attaches_infra(docker_service: DockerService) -> None:
     cm, networks, network = _isolated_network_docker(None)
@@ -4736,7 +4740,7 @@ async def test_ensure_isolated_network_retries_with_ipv4_isolation_only_when_the
     async def create(config: dict[str, object]) -> MagicMock:
         sent.append(dict(config))
         if "com.docker.network.bridge.gateway_mode_ipv6" in config["Options"]:  # type: ignore[operator]
-            raise DockerError(status=400, message="invalid ipv6 gateway mode")
+            raise DockerError(status=400, message=_IPV6_GATEWAY_MODE_REJECTION)
         return network
 
     networks.create = AsyncMock(side_effect=create)
@@ -4753,18 +4757,67 @@ async def test_ensure_isolated_network_retries_with_ipv4_isolation_only_when_the
 
 
 @pytest.mark.asyncio
-async def test_ensure_isolated_network_fails_instead_of_creating_it_without_gateway_isolation(docker_service: DockerService) -> None:
+@pytest.mark.parametrize("message", [_IPV6_GATEWAY_MODE_REJECTION, "gateway mode 'isolated' can only be used for an internal network"])
+async def test_ensure_isolated_network_fails_instead_of_creating_it_without_gateway_isolation(
+    docker_service: DockerService, message: str
+) -> None:
     cm, networks, network = _isolated_network_docker(None)
-    networks.create = AsyncMock(side_effect=DockerError(status=400, message="invalid gateway mode"))
+    networks.create = AsyncMock(side_effect=DockerError(status=400, message=message))
 
     with (
         patch("server.docker.Docker", return_value=cm),
         patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
-        pytest.raises(AppError, match="rejected the gateway isolation"),
+        pytest.raises(AppError, match="rejected the gateway isolation") as exc,
     ):
         await docker_service.ensure_isolated_network("my-net")
 
+    assert message in str(exc.value)
+    assert networks.create.await_count == 2
     assert all("Options" in call.args[0] for call in networks.create.call_args_list)
+    network.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_fails_with_dockers_message_when_it_is_not_about_the_gateway_mode(
+    docker_service: DockerService,
+) -> None:
+    cm, networks, network = _isolated_network_docker(None)
+    networks.create = AsyncMock(side_effect=DockerError(status=400, message=_ADDRESS_POOLS_EXHAUSTED))
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
+        pytest.raises(AppError, match=_ADDRESS_POOLS_EXHAUSTED) as exc,
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert "gateway isolation" not in str(exc.value)
+    assert "Upgrade Docker" not in str(exc.value)
+    networks.create.assert_awaited_once()
+    network.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ensure_isolated_network_fails_with_dockers_message_when_the_ipv4_only_retry_fails_for_another_reason(
+    docker_service: DockerService,
+) -> None:
+    cm, networks, network = _isolated_network_docker(None)
+    networks.create = AsyncMock(
+        side_effect=[
+            DockerError(status=400, message=_IPV6_GATEWAY_MODE_REJECTION),
+            DockerError(status=400, message=_ADDRESS_POOLS_EXHAUSTED),
+        ]
+    )
+
+    with (
+        patch("server.docker.Docker", return_value=cm),
+        patch.object(docker_service, "get_server_version", AsyncMock(return_value=(28, 0, 0))),
+        pytest.raises(AppError, match=_ADDRESS_POOLS_EXHAUSTED) as exc,
+    ):
+        await docker_service.ensure_isolated_network("my-net")
+
+    assert "gateway isolation" not in str(exc.value)
+    assert networks.create.await_count == 2
     network.connect.assert_not_awaited()
 
 
