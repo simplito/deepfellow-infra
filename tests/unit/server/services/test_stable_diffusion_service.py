@@ -1706,17 +1706,19 @@ async def test_handler_returns_images_response_on_success() -> None:
 
 
 @pytest.mark.asyncio
-async def test_handler_raises_500_when_sd_returns_non_200() -> None:
+@pytest.mark.parametrize(("upstream_status", "expected_status"), [(400, 400), (404, 404), (422, 422), (499, 499), (500, 500), (503, 500)])
+async def test_handler_maps_sd_non_200_status(upstream_status: int, expected_status: int) -> None:
     handler = _stable_diffusion_handler("http://localhost:7860", "my-model")
     body = ImagesRequest(prompt="draw a cat", model="sd")
 
     with (
-        patch("server.services.stable_diffusion_service.ClientSession", return_value=_make_session_mock(status=500)),
+        patch("server.services.stable_diffusion_service.ClientSession", return_value=_make_session_mock(status=upstream_status)),
         pytest.raises(HTTPException) as exc_info,
     ):
         await handler(body, None)
 
-    assert exc_info.value.status_code == 500
+    assert exc_info.value.status_code == expected_status
+    assert exc_info.value.detail == f"Stable Diffusion Next Web UI answered with status {upstream_status}."
 
 
 @pytest.mark.asyncio
