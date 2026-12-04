@@ -82,6 +82,10 @@ _CUDA_REQUIREMENT_RE = re.compile(r"unsatisfied condition: cuda>=(\d+\.\d+)")
 _MIN_GATEWAY_ISOLATION_VERSION = (28, 0)
 _GATEWAY_MODE_IPV4_OPTION = "com.docker.network.bridge.gateway_mode_ipv4"
 _GATEWAY_MODE_IPV6_OPTION = "com.docker.network.bridge.gateway_mode_ipv6"
+#: A 400 from network creation that is about the gateway mode option, e.g. "failed to parse
+#: com.docker.network.bridge.gateway_mode_ipv6 value: isolated (unknown gateway mode isolated)" or "gateway mode 'isolated'
+#: can only be used for an internal network"; any other 400 (e.g. no free address pool) is not a rejected isolation.
+_GATEWAY_MODE_ERROR_RE = re.compile(r"gateway[ _]mode", re.IGNORECASE)
 
 
 #: First patched release of each docker line for CVE-2024-29018 (the internal DNS resolver forwards a container's queries to
@@ -2183,21 +2187,29 @@ class DockerService:
         """Create the network without a gateway address on the host side, so the container cannot reach the host's own services.
 
         The daemon version check is only a hint, so a daemon that rejects the IPv6 option (e.g. IPv6 disabled) is retried
-        with the IPv4 option alone. Never silently creates the network without the isolation: when the daemon rejects it
-        too, or fails for another reason, the install fails, instead of exposing the host to every container on the network.
+        with the IPv4 option alone. Only a 400 whose message is about the gateway mode counts as a rejected isolation; any
+        other 400 (e.g. no free address pool) fails the install with Docker's own message. Never silently creates the network
+        without the isolation: when the daemon rejects it too, or fails for another reason, the install fails, instead of
+        exposing the host to every container on the network.
         """
         ipv4 = {_GATEWAY_MODE_IPV4_OPTION: "isolated"}
+        rejection = ""
         for options in ({**ipv4, _GATEWAY_MODE_IPV6_OPTION: "isolated"}, ipv4):
             try:
                 return await docker.networks.create({**config, "Options": options})
             except DockerError as e:
                 if e.status != 400:
                     raise
+                if not _GATEWAY_MODE_ERROR_RE.search(e.message):
+                    msg = f"Docker could not create the network {config['Name']!r}: {e.message}"
+                    raise AppError(msg) from e
+                rejection = e.message
                 logger.warning(f"Docker rejected gateway isolation options {sorted(options)} for network {config['Name']!r}: {e.message}")
         msg = (
             f"Docker rejected the gateway isolation of the network {config['Name']!r}, so it was not created: a container on it would "
             "reach services listening on all addresses of the host (e.g. SSH, a proxy or DNS server). Upgrade Docker, or create "
-            f"the internal network {config['Name']!r} manually (the installation then warns about the missing isolation)."
+            f"the internal network {config['Name']!r} manually (the installation then warns about the missing isolation). "
+            f"Docker: {rejection}"
         )
         raise AppError(msg)
 
