@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Mesh proxies of custom endpoints (e.g. doc-chunker) use the model's proxy timeout instead of the standard one.
 - Qwen3-Reranker on SGLang gives different scores to relevant and irrelevant documents (it now starts with the Qwen3 reranker chat template).
+- Stable Diffusion image generation passes on the 4xx status of Stable Diffusion Next (e.g. an unknown sampler) instead of answering HTTP 500; server failures still answer 500.
 
 ## [0.42.0] - 2026-12-02
 

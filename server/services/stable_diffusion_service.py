@@ -1004,9 +1004,10 @@ def _stable_diffusion_handler(base_url: str, model_filename: str) -> EndpointCal
                 response = await client.post(gen_img_url, json=settings.model_dump(), timeout=600)  # type: ignore
 
             if response.status != 200:
-                raise HTTPException(
-                    500, (f"Something went wrong inside Stable Diffusion Next Web UI. Error {response.status}: {response.content}")
-                )
+                # A client error (4xx) keeps its status, so it is not reported to Sentry; anything else is a server failure.
+                # Only the status goes into the text: it reaches the client and Sentry, so no upstream response body.
+                status = response.status if 400 <= response.status < 500 else 500
+                raise HTTPException(status, f"Stable Diffusion Next Web UI answered with status {response.status}.")
 
             data_raw = await response.json()
 
