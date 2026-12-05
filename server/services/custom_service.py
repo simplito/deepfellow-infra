@@ -5,6 +5,7 @@
 
 import asyncio
 import copy
+import os
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, Any, Final
 from urllib.parse import urlsplit
 
+import certifi
 from fastapi import HTTPException
 from pydantic import BaseModel, BeforeValidator, Field, ValidationInfo, field_validator
 
@@ -70,9 +72,13 @@ from server.utils.size_fetcher import fmt_size
 # Token window accepted by BAAI/bge-m3, which the deepfellow-bge-m3 image serves unmodified.
 BGE_M3_CONTEXT_WINDOW = 8192
 DOC_CHUNKER_PROXY_TIMEOUT_SECONDS: Final = 7200
-# This Infra's compose service name, as its containers on the docker subnet reach it. Not unique when several Infra instances
-# share one docker network: it resolves to any of them, so this Infra's key can reach the wrong one.
-DOC_CHUNKER_DEFAULT_GATEWAY_URL: Final = "http://infra:8086"
+# This Infra's compose service name and port, as its containers on the docker subnet reach it. Not unique when several Infra
+# instances share one docker network: it resolves to any of them, so this Infra's key can reach the wrong one.
+DOC_CHUNKER_GATEWAY_ADDRESS: Final = "infra:8086"
+# Where doc-chunker finds the CA bundle that Infra itself trusts (see `_doc_chunker_trust`).
+DOC_CHUNKER_TRUST_DIR_NAME: Final = "trust"
+DOC_CHUNKER_TRUST_CONTAINER_DIR: Final = "/trust"
+DOC_CHUNKER_CA_BUNDLE_NAME: Final = "ca-bundle.pem"
 
 type SrvCustomModelX = Callable[["CustomService", str | None], SrvCustomModel]
 type DockerOptionsOrCallable = DockerOptions | Callable[[InstallModelOptions], DockerOptions]
@@ -91,13 +97,103 @@ def _normalize_url(url: str) -> tuple[str, str | None, int | None, str] | None:
         return None
 
 
+def _own_scheme() -> str:
+    """Return the scheme this Infra serves, as `df-cli` records it in `DF_TLS_MODE`.
+
+    `https` is served with a certificate; `external` is plain http behind a proxy that ends TLS. An install without
+    the variable (made before it existed, or set up with `ssl-on` by an older `df-cli`) is https when uvicorn has a
+    certificate, and http otherwise.
+    """
+    mode = os.environ.get("DF_TLS_MODE")
+    if mode in {"https", "external"}:
+        return "https" if mode == "https" else "http"
+    return "https" if os.environ.get("UVICORN_SSL_CERTFILE") else "http"
+
+
+def _default_gateway_url() -> str:
+    """Return the address of Infra on the docker subnet, in the scheme it serves."""
+    return f"{_own_scheme()}://{DOC_CHUNKER_GATEWAY_ADDRESS}"
+
+
 def _is_own_gateway_url(url: str, config: AppSettings) -> bool:
-    """Whether `url` is this Infra's subnet address or its public `infra_url` (literal match, no DNS)."""
+    """Whether `url` is this Infra's subnet address (in either scheme) or its public `infra_url` (literal match, no DNS)."""
     normalized = _normalize_url(url)
     if normalized is None:
         return False
-    own_urls = [DOC_CHUNKER_DEFAULT_GATEWAY_URL, config.infra_url] if config.infra_url else [DOC_CHUNKER_DEFAULT_GATEWAY_URL]
+    own_urls = [f"http://{DOC_CHUNKER_GATEWAY_ADDRESS}", f"https://{DOC_CHUNKER_GATEWAY_ADDRESS}"]
+    if config.infra_url:
+        own_urls.append(config.infra_url)
     return any(normalized == _normalize_url(own_url) for own_url in own_urls)
+
+
+def _match_own_scheme(url: str) -> str:
+    """Return `url` in the scheme this Infra serves when it is this Infra's subnet address in the other one.
+
+    A gateway address saved by an install from before TLS (`http://infra:8086`) or by an install since reinstalled with
+    `--tls external` would otherwise not reach Infra. Any other address, including this Infra's public `infra_url`, is left
+    as it is.
+    """
+    normalized = _normalize_url(url)
+    if normalized is None:
+        return url
+    scheme, host, port, _ = normalized
+    own = _own_scheme()
+    if host != "infra" or port != int(DOC_CHUNKER_GATEWAY_ADDRESS.rpartition(":")[2]) or scheme not in {"http", "https"} or scheme == own:
+        return url
+    return urlsplit(url.strip())._replace(scheme=own).geturl()
+
+
+def _doc_chunker_trust_bundle() -> tuple[str, bytes] | None:
+    """Return the CA bundle doc-chunker should trust, with the path it was read from; `None` without one.
+
+    The bundle is the one Infra sees at `SSL_CERT_FILE` (the one df-cli mounts). Without it, an Infra that serves https
+    with its own certificate (an install made with `ssl-on` by an older df-cli, which mounts no bundle) gets that
+    certificate. The public CAs always come first: `SSL_CERT_FILE` replaces doc-chunker's own trust list, so a bundle
+    without them (a hand-made one with only the internal CA) would break its calls to public sites. The duplicates in a
+    bundle that already has them are harmless.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    source = os.environ.get("SSL_CERT_FILE")
+    if not source:
+        source = os.environ.get("UVICORN_SSL_CERTFILE")
+        if not source or _own_scheme() != "https":
+            return None
+    public_cas = Path(certifi.where()).read_bytes()
+    return source, public_cas + (b"" if public_cas.endswith(b"\n") else b"\n") + Path(source).read_bytes()
+
+
+def _doc_chunker_trust(custom_service: "CustomService") -> tuple[list[str], dict[str, str]]:
+    """Give doc-chunker the CA bundle Infra trusts, so it can verify the certificate of this Infra's https gateway.
+
+    Copies the bundle (see `_doc_chunker_trust_bundle`) into Infra's storage, which has the same path on the host and in
+    Infra's container, so it can be bind-mounted into doc-chunker. A directory is mounted rather than the file, so that a
+    bundle replaced after a CA or certificate renewal reaches the container too. The copy is made every time the container
+    is built, and an unreadable or missing bundle leaves the container as it was.
+
+    Returns:
+        Volumes and environment variables to add to the doc-chunker container; both empty without a bundle.
+    """
+    source = os.environ.get("SSL_CERT_FILE") or os.environ.get("UVICORN_SSL_CERTFILE") or ""
+    try:
+        found = _doc_chunker_trust_bundle()
+        if found is None:
+            return [], {}
+        source, bundle = found
+        trust_dir = custom_service.get_working_dir() / "doc_chunker" / DOC_CHUNKER_TRUST_DIR_NAME
+        trust_dir.mkdir(parents=True, exist_ok=True)
+        target = trust_dir / DOC_CHUNKER_CA_BUNDLE_NAME
+        if not target.is_file() or target.read_bytes() != bundle:
+            temporary = trust_dir / f".{DOC_CHUNKER_CA_BUNDLE_NAME}.{uuid.uuid4().hex}.tmp"
+            temporary.write_bytes(bundle)
+            temporary.replace(target)
+    except OSError:
+        logger.warning("Could not prepare the CA bundle from %s for doc-chunker; it will not trust this Infra's CA", source, exc_info=True)
+        return [], {}
+    return [f"{trust_dir}:{DOC_CHUNKER_TRUST_CONTAINER_DIR}:ro"], {
+        "SSL_CERT_FILE": f"{DOC_CHUNKER_TRUST_CONTAINER_DIR}/{DOC_CHUNKER_CA_BUNDLE_NAME}"
+    }
 
 
 def _model_default_image(model: "SrvCustomModel", hardware: str | None) -> str | None:
@@ -1207,8 +1303,8 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
                 name="infra_api_url",
                 description="Inference gateway | base URL of the OpenAI-compatible API used to describe images and transcribe audio. ",
                 required=True,
-                placeholder=DOC_CHUNKER_DEFAULT_GATEWAY_URL,
-                default=DOC_CHUNKER_DEFAULT_GATEWAY_URL,
+                placeholder=_default_gateway_url(),
+                default=_default_gateway_url(),
             ),
             # Empty on purpose: this Infra's key is filled in only in generate_docker_options, never in the spec.
             ModelField(
@@ -1269,7 +1365,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
     def generate_docker_options(model_fields: InstallModelOptions) -> DockerOptions:
         hardware_parts = custom_service.get_specified_hardware_parts(model_fields.get("hardware"))
         # A blank value, or a model installed before install_model filled in field defaults.
-        gateway_url = str(model_fields.get("infra_api_url") or "").strip() or DOC_CHUNKER_DEFAULT_GATEWAY_URL
+        gateway_url = _match_own_scheme(str(model_fields.get("infra_api_url") or "").strip() or _default_gateway_url())
         gateway_api_key = str(model_fields.get("infra_api_key") or "")
         if not gateway_api_key and _is_own_gateway_url(gateway_url, custom_service.config):
             # Read on every call, so a rotated key lands on the next container rebuild.
@@ -1279,6 +1375,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
             if _is_gpu_hardware(hardware_parts)
             else "hub.simplito.com/deepfellow/doc-chunker-cpu:v2.5.0"
         )
+        trust_volumes, trust_env_vars = _doc_chunker_trust(custom_service)
         return DockerOptions(
             image_port=8000,
             name="doc_chunker",
@@ -1286,7 +1383,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
             image=image,
             restart="unless-stopped",
             # DATA_DIR (default /var/lib/doc-chunker): registered tokenizers and async job uploads/results.
-            volumes=[f"{custom_service.get_working_dir()}/doc_chunker/data:/var/lib/doc-chunker"],
+            volumes=[f"{custom_service.get_working_dir()}/doc_chunker/data:/var/lib/doc-chunker", *trust_volumes],
             hardware=hardware_parts,
             subnet=subnet,
             env_vars={
@@ -1305,6 +1402,7 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
                 "AUDIO_STT_MAX_TIME": model_fields.get("audio_stt_max_time", "600"),
                 "AUDIO_SILENCE_THRESHOLD": model_fields.get("audio_silence_threshold", "2"),
                 "HF_HUB_DISABLE_TELEMETRY": "1",
+                **trust_env_vars,
             },
             healthcheck={
                 "test": "wget -q --spider http://localhost:8000/health",

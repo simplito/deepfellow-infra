@@ -46,9 +46,38 @@ def test_check_health_on_http_error(side_effect: Exception) -> None:
 
 def test_get_health_url_defaults_to_http(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("UVICORN_SSL_CERTFILE", raising=False)
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
     assert get_health_url() == "http://localhost:8086/health"
 
 
 def test_get_health_url_uses_https_when_tls_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
     monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/certs/cert.pem")
     assert get_health_url() == "https://localhost:8086/health"
+
+
+@pytest.mark.parametrize(
+    ("tls_mode", "certificate", "expected"),
+    [
+        ("https", False, "https"),
+        ("https", True, "https"),
+        ("external", False, "http"),
+        ("external", True, "http"),
+        ("other", False, "http"),
+        ("other", True, "https"),
+        ("", True, "https"),
+        (None, True, "https"),
+        (None, False, "http"),
+    ],
+)
+def test_get_health_url_follows_df_tls_mode_and_falls_back_to_the_certificate(
+    monkeypatch: pytest.MonkeyPatch, tls_mode: str | None, certificate: bool, expected: str
+) -> None:
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
+    monkeypatch.delenv("UVICORN_SSL_CERTFILE", raising=False)
+    if tls_mode is not None:
+        monkeypatch.setenv("DF_TLS_MODE", tls_mode)
+    if certificate:
+        monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/certs/cert.pem")
+
+    assert get_health_url() == f"{expected}://localhost:8086/health"

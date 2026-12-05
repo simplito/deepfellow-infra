@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - Mesh proxies of custom endpoints (e.g. doc-chunker) use the model's proxy timeout instead of the standard one.
 - When Docker cannot create a service's isolated network for a reason other than gateway isolation (e.g. no free address pool), the install fails with Docker's own message instead of advising a Docker upgrade.
+- doc-chunker reaches Infra over https and trusts its CA, so image description and audio and video transcription work on an Infra with TLS.
 
 ## [0.42.0] - 2026-12-02
 
