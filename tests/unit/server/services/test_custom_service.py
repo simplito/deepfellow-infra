@@ -4,9 +4,11 @@
 import asyncio
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import certifi
 import pytest
 from fastapi import HTTPException
 from pydantic import SecretStr
@@ -17,7 +19,6 @@ from server.models.models import AddCustomModelIn, InstallModelIn, ListModelsFil
 from server.models.services import InstallServiceIn, UninstallServiceIn
 from server.services.base2_service import CustomModel, Instance, InstanceConfig, ModelConfig
 from server.services.custom_service import (
-    DOC_CHUNKER_DEFAULT_GATEWAY_URL,
     DOC_CHUNKER_PROXY_TIMEOUT_SECONDS,
     CustomService,
     DownloadedInfo,
@@ -25,7 +26,11 @@ from server.services.custom_service import (
     ModelInstalledInfo,
     SrvCustomModel,
     _const,  # pyright: ignore[reportPrivateUsage]
+    _default_gateway_url,  # pyright: ignore[reportPrivateUsage]
+    _doc_chunker_trust,  # pyright: ignore[reportPrivateUsage]
     _is_own_gateway_url,  # pyright: ignore[reportPrivateUsage]
+    _match_own_scheme,  # pyright: ignore[reportPrivateUsage]
+    _own_scheme,  # pyright: ignore[reportPrivateUsage]
     create_bge_m3_model,
     create_doc_chunker_model,
     create_gliner_model,
@@ -42,6 +47,14 @@ _CUSTOM_MODEL_DATA: dict[str, Any] = {
     "image": "test/image:latest",
     "image_port": 8000,
 }
+
+
+@pytest.fixture(autouse=True)
+def plain_http_infra(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Infra without a certificate and without a CA bundle, whatever the machine running the tests has set."""
+    monkeypatch.delenv("UVICORN_SSL_CERTFILE", raising=False)
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
 
 
 @pytest.fixture
@@ -1764,7 +1777,8 @@ def test_create_doc_chunker_model_falls_back_to_default_version(svc: CustomServi
         ("  http://infra:8086  ", "", True),
         ("http://infra:8087", "", False),
         ("http://infra", "", False),
-        ("https://infra:8086", "", False),
+        ("https://infra:8086", "", True),
+        ("HTTPS://INFRA:8086/", "", True),
         ("https://gateway.example.com", "", False),
         ("", "", False),
         ("http://infra:notaport", "", False),
@@ -1788,10 +1802,10 @@ def test_is_own_gateway_url_matches_only_this_infra(deps: dict[str, Any], url: s
 @pytest.mark.parametrize(
     ("spec", "expected_url", "expected_key"),
     [
-        ({}, DOC_CHUNKER_DEFAULT_GATEWAY_URL, "infra-key"),
-        ({"infra_api_url": "", "infra_api_key": ""}, DOC_CHUNKER_DEFAULT_GATEWAY_URL, "infra-key"),
-        ({"infra_api_url": None, "infra_api_key": None}, DOC_CHUNKER_DEFAULT_GATEWAY_URL, "infra-key"),
-        ({"infra_api_url": "   "}, DOC_CHUNKER_DEFAULT_GATEWAY_URL, "infra-key"),
+        ({}, "http://infra:8086", "infra-key"),
+        ({"infra_api_url": "", "infra_api_key": ""}, "http://infra:8086", "infra-key"),
+        ({"infra_api_url": None, "infra_api_key": None}, "http://infra:8086", "infra-key"),
+        ({"infra_api_url": "   "}, "http://infra:8086", "infra-key"),
         ({"infra_api_url": "http://infra:8086/", "infra_api_key": ""}, "http://infra:8086/", "infra-key"),
         ({"infra_api_url": "http://infra:8086", "infra_api_key": "custom-key"}, "http://infra:8086", "custom-key"),
         ({"infra_api_url": "https://gateway.example.com"}, "https://gateway.example.com", ""),
@@ -1847,7 +1861,7 @@ def test_doc_chunker_gateway_fields_default_to_this_infra_without_a_key(svc: Cus
     url_field = fields["infra_api_url"]
     key_field = fields["infra_api_key"]
 
-    assert url_field.default == DOC_CHUNKER_DEFAULT_GATEWAY_URL
+    assert url_field.default == "http://infra:8086"
     assert key_field.default == ""
     assert key_field.type == "password"
     assert "infra-key" not in svc.models["default"]["doc_chunker"].model_spec.model_dump_json()
@@ -1873,7 +1887,7 @@ def _set_installed_doc_chunker(svc: CustomService, spec: dict[str, Any]) -> None
 async def test_get_duplicate_spec_blanks_infra_key_of_not_installed_doc_chunker(svc: CustomService):
     spec = await svc.get_duplicate_spec("default", "doc_chunker")
 
-    assert spec["envs"]["INFRA_API_URL"] == DOC_CHUNKER_DEFAULT_GATEWAY_URL
+    assert spec["envs"]["INFRA_API_URL"] == "http://infra:8086"
     assert spec["envs"]["INFRA_API_KEY"] == ""
     assert "infra-key" not in spec["envs"].values()
 
@@ -1904,7 +1918,7 @@ async def test_get_duplicate_spec_with_empty_infra_key_keeps_envs_as_is(svc: Cus
 
     assert spec["envs"]["INFRA_API_KEY"] == ""
     assert spec["envs"]["MAX_QUEUED_JOBS"] == "100"
-    assert spec["envs"]["INFRA_API_URL"] == DOC_CHUNKER_DEFAULT_GATEWAY_URL
+    assert spec["envs"]["INFRA_API_URL"] == "http://infra:8086"
 
 
 @pytest.mark.asyncio
@@ -1928,7 +1942,7 @@ async def test_install_model_doc_chunker_keeps_infra_key_out_of_persisted_config
     assert persisted_spec is not None
     assert persisted_spec["hardware"] == "CPU"
     assert persisted_spec["prefix"] == "doc_chunker"
-    assert persisted_spec["infra_api_url"] == DOC_CHUNKER_DEFAULT_GATEWAY_URL
+    assert persisted_spec["infra_api_url"] == "http://infra:8086"
     assert persisted_spec["infra_api_key"] == ""
     assert "infra-key" not in instance_config.model_dump_json()
 
@@ -2576,3 +2590,302 @@ def test_default_model_spec_offers_container_internet_access_on_by_default(svc: 
     field = next(f for f in svc.get_default_model_spec("p").fields if f.name == "container_internet_access")
 
     assert (field.type, field.default) == ("bool", "true")
+
+
+def test_own_scheme_is_http_without_a_certificate():
+    assert _own_scheme() == "http"
+    assert _default_gateway_url() == "http://infra:8086"
+
+
+def test_own_scheme_is_https_with_a_certificate(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+
+    assert _own_scheme() == "https"
+    assert _default_gateway_url() == "https://infra:8086"
+
+
+@pytest.mark.parametrize(
+    ("tls_mode", "certificate", "expected"),
+    [
+        ("https", False, "https"),
+        ("https", True, "https"),
+        ("external", False, "http"),
+        ("external", True, "http"),
+        ("other", False, "http"),
+        ("other", True, "https"),
+        ("", True, "https"),
+        (None, True, "https"),
+        (None, False, "http"),
+    ],
+)
+def test_own_scheme_follows_df_tls_mode_and_falls_back_to_the_certificate(
+    monkeypatch: pytest.MonkeyPatch, tls_mode: str | None, certificate: bool, expected: str
+):
+    if tls_mode is not None:
+        monkeypatch.setenv("DF_TLS_MODE", tls_mode)
+    if certificate:
+        monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+
+    assert _own_scheme() == expected
+
+
+@pytest.mark.parametrize(
+    ("certificate", "url", "expected"),
+    [
+        (True, "http://infra:8086", "https://infra:8086"),
+        (True, "http://infra:8086/", "https://infra:8086/"),
+        (True, "HTTP://INFRA:8086", "https://INFRA:8086"),
+        (True, "  http://infra:8086  ", "https://infra:8086"),
+        (True, "https://infra:8086", "https://infra:8086"),
+        (False, "https://infra:8086", "http://infra:8086"),
+        (False, "http://infra:8086", "http://infra:8086"),
+        (True, "http://infra:8087", "http://infra:8087"),
+        (True, "http://infra", "http://infra"),
+        (True, "http://infra2:8086", "http://infra2:8086"),
+        (True, "http://gateway.example.com", "http://gateway.example.com"),
+        (False, "https://gateway.example.com", "https://gateway.example.com"),
+        (True, "http://infra:notaport", "http://infra:notaport"),
+        (True, "ftp://infra:8086", "ftp://infra:8086"),
+    ],
+)
+def test_match_own_scheme_changes_only_the_subnet_address_of_this_infra(
+    monkeypatch: pytest.MonkeyPatch, certificate: bool, url: str, expected: str
+):
+    if certificate:
+        monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+
+    result = _match_own_scheme(url)
+
+    assert result == expected
+
+
+def test_doc_chunker_gateway_default_follows_the_scheme_infra_serves(deps: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+    svc_tls = CustomService(**deps)
+
+    url_field = {f.name: f for f in svc_tls.models["default"]["doc_chunker"].model_spec.fields}["infra_api_url"]
+
+    assert url_field.default == "https://infra:8086"
+    assert url_field.placeholder == "https://infra:8086"
+
+
+@pytest.mark.parametrize(
+    ("certificate", "spec", "expected_url", "expected_key"),
+    [
+        (True, {}, "https://infra:8086", "infra-key"),
+        (True, {"infra_api_url": ""}, "https://infra:8086", "infra-key"),
+        (True, {"infra_api_url": "http://infra:8086"}, "https://infra:8086", "infra-key"),
+        (True, {"infra_api_url": "http://infra:8086/"}, "https://infra:8086/", "infra-key"),
+        (True, {"infra_api_url": "https://infra:8086"}, "https://infra:8086", "infra-key"),
+        (True, {"infra_api_url": "http://infra:8086", "infra_api_key": "custom-key"}, "https://infra:8086", "custom-key"),
+        (True, {"infra_api_url": "http://gateway.example.com"}, "http://gateway.example.com", ""),
+        (False, {"infra_api_url": "https://infra:8086"}, "http://infra:8086", "infra-key"),
+        (False, {}, "http://infra:8086", "infra-key"),
+    ],
+)
+def test_create_doc_chunker_model_gives_the_gateway_the_scheme_infra_serves(
+    deps: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    certificate: bool,
+    spec: dict[str, Any],
+    expected_url: str,
+    expected_key: str,
+):
+    if certificate:
+        monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+    model = create_doc_chunker_model(CustomService(**deps), "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU", **spec})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars is not None
+    assert docker_opts.env_vars["INFRA_API_URL"] == expected_url
+    assert docker_opts.env_vars["INFRA_API_KEY"] == expected_key
+
+
+def test_create_doc_chunker_model_keeps_the_public_infra_url_as_it_is(deps: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+    deps["config"].infra_url = "http://infra.example.com"
+    model = create_doc_chunker_model(CustomService(**deps), "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU", "infra_api_url": "http://infra.example.com"})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars is not None
+    assert docker_opts.env_vars["INFRA_API_URL"] == "http://infra.example.com"
+    assert docker_opts.env_vars["INFRA_API_KEY"] == "infra-key"
+
+
+def test_create_doc_chunker_model_without_a_ca_bundle_builds_the_container_as_before(svc: CustomService):
+    model = create_doc_chunker_model(svc, "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU"})  # pyright: ignore[reportCallIssue]
+
+    assert docker_opts.env_vars is not None
+    assert "SSL_CERT_FILE" not in docker_opts.env_vars
+    assert docker_opts.volumes is not None
+    assert len(docker_opts.volumes) == 1
+
+
+def test_doc_chunker_trust_copies_the_bundle_infra_trusts(deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("PUBLIC AND INTERNAL CAS")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    svc_with_storage = CustomService(**deps)
+
+    volumes, env_vars = _doc_chunker_trust(svc_with_storage)
+
+    trust_dir = storage / "custom" / "doc_chunker" / "trust"
+    assert volumes == [f"{trust_dir}:/trust:ro"]
+    assert env_vars == {"SSL_CERT_FILE": "/trust/ca-bundle.pem"}
+    assert (trust_dir / "ca-bundle.pem").read_bytes() == Path(certifi.where()).read_bytes().rstrip(b"\n") + b"\nPUBLIC AND INTERNAL CAS"
+
+
+def test_doc_chunker_trust_replaces_a_bundle_that_changed(deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("OLD")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    svc_with_storage = CustomService(**deps)
+    _doc_chunker_trust(svc_with_storage)
+    bundle.write_text("NEW")
+
+    _doc_chunker_trust(svc_with_storage)
+
+    trust_dir = storage / "custom" / "doc_chunker" / "trust"
+    assert (trust_dir / "ca-bundle.pem").read_bytes().endswith(b"\nNEW")
+    assert [path.name for path in trust_dir.iterdir()] == ["ca-bundle.pem"]
+
+
+def test_doc_chunker_trust_leaves_an_unchanged_bundle_alone(deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("SAME")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    svc_with_storage = CustomService(**deps)
+    _doc_chunker_trust(svc_with_storage)
+    target = storage / "custom" / "doc_chunker" / "trust" / "ca-bundle.pem"
+    first = target.stat().st_mtime_ns
+
+    _doc_chunker_trust(svc_with_storage)
+
+    assert target.stat().st_mtime_ns == first
+
+
+def test_doc_chunker_trust_is_empty_without_a_bundle_path(svc: CustomService):
+    volumes, env_vars = _doc_chunker_trust(svc)
+
+    assert volumes == []
+    assert env_vars == {}
+
+
+def test_doc_chunker_trust_is_empty_when_the_bundle_is_missing(svc: CustomService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+
+    volumes, env_vars = _doc_chunker_trust(svc)
+
+    assert volumes == []
+    assert env_vars == {}
+
+
+def test_doc_chunker_trust_is_empty_when_the_copy_cannot_be_written(deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("CAS")
+    svc_with_storage = CustomService(**deps)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where the storage directory should be")
+    deps["config"].get_storage_services_dir.return_value = blocked
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+
+    volumes, env_vars = _doc_chunker_trust(svc_with_storage)
+
+    assert volumes == []
+    assert env_vars == {}
+
+
+def test_doc_chunker_trust_gives_an_infra_with_its_own_certificate_and_no_bundle_the_public_cas_and_that_certificate(
+    deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    certificate = tmp_path / "cert.pem"
+    certificate.write_text("INFRA CERTIFICATE")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", str(certificate))
+
+    volumes, env_vars = _doc_chunker_trust(CustomService(**deps))
+
+    trust_dir = storage / "custom" / "doc_chunker" / "trust"
+    assert volumes == [f"{trust_dir}:/trust:ro"]
+    assert env_vars == {"SSL_CERT_FILE": "/trust/ca-bundle.pem"}
+    content = (trust_dir / "ca-bundle.pem").read_bytes()
+    assert content.startswith(Path(certifi.where()).read_bytes())
+    assert content.endswith(b"INFRA CERTIFICATE")
+
+
+def test_doc_chunker_trust_prefers_the_bundle_df_cli_mounts_over_the_certificate_and_adds_the_public_cas(
+    deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("DF-CLI BUNDLE")
+    certificate = tmp_path / "cert.pem"
+    certificate.write_text("INFRA CERTIFICATE")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", str(certificate))
+
+    _doc_chunker_trust(CustomService(**deps))
+
+    copied = (storage / "custom" / "doc_chunker" / "trust" / "ca-bundle.pem").read_bytes()
+    assert copied.startswith(Path(certifi.where()).read_bytes())
+    assert copied.endswith(b"\nDF-CLI BUNDLE")
+    assert b"INFRA CERTIFICATE" not in copied
+
+
+def test_doc_chunker_trust_is_empty_for_an_infra_behind_a_proxy_even_with_a_certificate(
+    svc: CustomService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    certificate = tmp_path / "cert.pem"
+    certificate.write_text("INFRA CERTIFICATE")
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("DF_TLS_MODE", "external")
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", str(certificate))
+
+    assert _doc_chunker_trust(svc) == ([], {})
+
+
+def test_doc_chunker_trust_is_empty_when_the_certificate_is_unreadable(svc: CustomService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("DF_TLS_MODE", raising=False)
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", str(tmp_path / "missing.pem"))
+
+    assert _doc_chunker_trust(svc) == ([], {})
+
+
+def test_create_doc_chunker_model_mounts_the_ca_bundle_read_only(deps: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bundle = tmp_path / "ca-bundle.pem"
+    bundle.write_text("CAS")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    deps["config"].get_storage_services_dir.return_value = storage
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    monkeypatch.setenv("UVICORN_SSL_CERTFILE", "/ssl/cert.pem")
+    model = create_doc_chunker_model(CustomService(**deps), "172.20.0.0/16")
+
+    docker_opts = model.options({"hardware": "CPU"})  # pyright: ignore[reportCallIssue]
+
+    trust_dir = storage / "custom" / "doc_chunker" / "trust"
+    assert docker_opts.env_vars is not None
+    assert docker_opts.env_vars["SSL_CERT_FILE"] == "/trust/ca-bundle.pem"
+    assert docker_opts.env_vars["INFRA_API_URL"] == "https://infra:8086"
+    assert docker_opts.volumes is not None
+    assert f"{trust_dir}:/trust:ro" in docker_opts.volumes
