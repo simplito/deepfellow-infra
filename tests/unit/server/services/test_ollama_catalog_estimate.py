@@ -237,28 +237,28 @@ async def test_an_instance_on_gpus_where_ollama_starts_at_262144_tokens_gets_no_
 @pytest.mark.asyncio
 async def test_a_cpu_instance_on_a_host_with_a_big_gpu_starts_at_4096_whatever_the_vram_of_the_host(svc: OllamaService) -> None:
     cast("MagicMock", svc.hardware).total_vram_gb = 48.0
-    svc.default_context_length = svc.get_default_context_value()
 
     with (
         _hardware(svc, [CpuInfo(model="cpu", avx512=True)]),
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value={}),
     ):
         result = await svc.list_models("default", ListModelsFilters())
+        default = svc.get_default_context_value("default")
 
-    assert svc.default_context_length != 4096
-    assert _listed(result) == _figure(on_gpu=False, context=4096)
+    assert default == 4096
+    assert _listed(result) == _figure(on_gpu=False, context=default)
 
 
 @pytest.mark.asyncio
 async def test_an_instance_on_one_card_of_a_host_with_more_vram_starts_at_4096(svc: OllamaService) -> None:
     cast("MagicMock", svc.hardware).total_vram_gb = 32.0
-    svc.default_context_length = svc.get_default_context_value()
 
     with _hardware(svc, _gpus("16 GB")), patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value={}):
         result = await svc.list_models("default", ListModelsFilters())
+        default = svc.get_default_context_value("default")
 
-    assert svc.default_context_length == 32768
-    assert _listed(result) == _figure(on_gpu=True, context=4096)
+    assert default == 4096
+    assert _listed(result) == _figure(on_gpu=True, context=default)
 
 
 @pytest.mark.asyncio
