@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Service containers have built-in telemetry turned off where the image supports it.
 - Stable Diffusion no longer checks its public IP at startup.
 - The "Model is private" checkbox is removed from the custom and MCP add-model forms. Existing models keep their value, also when edited.
+- Docker Model Runner models are owned by `docker-model-runner` instead of `local`.
 
 ### Deprecated
 
