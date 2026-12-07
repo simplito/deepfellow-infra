@@ -282,7 +282,7 @@ class DockerModelRunnerService(Base2Service[InstalledInfo, DownloadedInfo]):
                 responses=None,
                 messages=None,
                 ollama_chat=None,
-                registration_options=RegistrationOptions(origin="local", alias=registered_alias),
+                registration_options=RegistrationOptions(origin="local", alias=registered_alias, owned_by=self.get_type()),
             )
         if model_type == "embedding":
             model_info.registration_id = self.endpoint_registry.register_embeddings_as_proxy(
@@ -292,7 +292,7 @@ class DockerModelRunnerService(Base2Service[InstalledInfo, DownloadedInfo]):
                     url=f"{installed_info.base_url}/engines/v1/embeddings",
                     rewrite_model_to=model_id,
                 ),
-                registration_options=RegistrationOptions(origin="local", alias=registered_alias),
+                registration_options=RegistrationOptions(origin="local", alias=registered_alias, owned_by=self.get_type()),
             )
         installed_info.models[model_id] = model_info
 
@@ -614,7 +614,7 @@ class DockerModelRunnerService(Base2Service[InstalledInfo, DownloadedInfo]):
                     responses=None,
                     messages=None,
                     ollama_chat=None,
-                    registration_options=RegistrationOptions(origin="local", alias=registered_alias),
+                    registration_options=RegistrationOptions(origin="local", alias=registered_alias, owned_by=self.get_type()),
                 )
             if model.type == "embedding":
                 model_info.registration_id = self.endpoint_registry.register_embeddings_as_proxy(
@@ -624,7 +624,7 @@ class DockerModelRunnerService(Base2Service[InstalledInfo, DownloadedInfo]):
                         url=f"{info.base_url}/engines/v1/embeddings",
                         rewrite_model_to=model_id,
                     ),
-                    registration_options=RegistrationOptions(origin="local", alias=registered_alias),
+                    registration_options=RegistrationOptions(origin="local", alias=registered_alias, owned_by=self.get_type()),
                 )
 
             info.models[model_id] = model_info

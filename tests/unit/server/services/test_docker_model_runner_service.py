@@ -248,6 +248,8 @@ def test_register_model_llm(svc: DockerModelRunnerService, deps: dict[str, Any])
     svc._register_model("default", installed, "ai/llama3.2", 2_000_000_000)  # pyright: ignore[reportPrivateUsage]
 
     deps["endpoint_registry"].register_chat_completion_as_proxy.assert_called_once()
+    registration_options = deps["endpoint_registry"].register_chat_completion_as_proxy.call_args.kwargs["registration_options"]
+    assert registration_options.owned_by == "docker-model-runner"
     assert "ai/llama3.2" in installed.models
     assert installed.models["ai/llama3.2"].type == "llm"
 
@@ -261,6 +263,7 @@ def test_register_model_embedding(svc: DockerModelRunnerService, deps: dict[str,
     svc._register_model("default", installed, emb_id, 0)  # pyright: ignore[reportPrivateUsage]
 
     deps["endpoint_registry"].register_embeddings_as_proxy.assert_called_once()
+    assert deps["endpoint_registry"].register_embeddings_as_proxy.call_args.kwargs["registration_options"].owned_by == "docker-model-runner"
     assert installed.models[emb_id].type == "embedding"
 
 
@@ -1063,6 +1066,8 @@ async def test_install_model_llm_registers_chat_completion(svc: DockerModelRunne
         await promise.wait()
 
     deps["endpoint_registry"].register_chat_completion_as_proxy.assert_called_once()
+    registration_options = deps["endpoint_registry"].register_chat_completion_as_proxy.call_args.kwargs["registration_options"]
+    assert registration_options.owned_by == "docker-model-runner"
     assert model_id in installed.models
 
 
@@ -1082,6 +1087,7 @@ async def test_install_model_embedding_registers_embeddings(svc: DockerModelRunn
         await promise.wait()
 
     deps["endpoint_registry"].register_embeddings_as_proxy.assert_called_once()
+    assert deps["endpoint_registry"].register_embeddings_as_proxy.call_args.kwargs["registration_options"].owned_by == "docker-model-runner"
 
 
 @pytest.mark.asyncio

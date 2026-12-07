@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Stable Diffusion no longer checks its public IP at startup.
 - doc-chunker installs `v2.6.0` by default (was `v2.5.0`). Its image now contains the models, so it is larger and starts without downloading them. A failed model warmup or OCR check now stops doc-chunker from starting (the container stays unhealthy) instead of being skipped.
 - The "Model is private" checkbox is removed from the custom and MCP add-model forms. Existing models keep their value, also when edited.
+- Docker Model Runner models are owned by `docker-model-runner` instead of `local`.
 
 ### Deprecated
 
