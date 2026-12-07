@@ -177,6 +177,8 @@ build_and_publish_docker_image:
     - export DEV_IMAGE_ID=$CI_REGISTRY_IMAGE:dev
     - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
     - docker build --build-arg DF_BUILD_COMMIT=$CI_COMMIT_SHA -t $IMAGE_ID -t $DEV_IMAGE_ID .
+    # The same check as in `build_dashboard_variant_image`, on the image that ships, before the push.
+    - docker run --rm --entrypoint sh $IMAGE_ID -c 'test -f /app/LICENSE && test -f /app/THIRD_PARTY.md'
     - docker push $IMAGE_ID
     - docker push $DEV_IMAGE_ID
   rules:
@@ -188,11 +190,11 @@ build_and_publish_docker_image:
 # Builds the image with the DeepFellow Dashboard in place of the legacy web UI, so the alternative UI has a gate
 # rather than only a description. It builds and does not push, because nothing deploys this variant yet.
 #
-# Manual, and allowed to fail, on purpose. It is a proof of concept, and a red pipeline must never be the price of one.
+# Automatic, and blocking. The last rule below says why.
 #
-# It needs one CI/CD variable, GITLAB_NPM_TOKEN, holding a read token for the Modular Frontend project's package
-# registry. Without it the job cannot install the Dashboard artifact, and it drops itself instead of failing.
-# `webui2/README.md` explains what kind of token that is.
+# It reads the Dashboard artifact from the Modular Frontend project's package registry with this job's
+# `CI_JOB_TOKEN`, which `variables` passes on as GITLAB_NPM_TOKEN. `webui2/README.md` explains the token of a
+# local build.
 build_dashboard_variant_image:
   stage: build
   image: docker:27.3.1
@@ -215,6 +217,11 @@ build_dashboard_variant_image:
     - docker run --rm --entrypoint sh dashboard-variant-check -c 'test -d /app/static/assets'
     # A UI build must never remove the committed files this service serves from the same directory.
     - docker run --rm --entrypoint sh dashboard-variant-check -c 'test -f /app/static/ollama.json'
+    # Every copy of the image must carry the license and the third-party notices. `.dockerignore` admits each one by
+    # name, so a rename drops it from the image with no other sign. Both UI variants share the builder stage that copies
+    # them, so this check catches such a drop on every branch, before any merge. `build_and_publish_docker_image` checks
+    # the image that it pushes again.
+    - docker run --rm --entrypoint sh dashboard-variant-check -c 'test -f /app/LICENSE && test -f /app/THIRD_PARTY.md'
   after_script:
     # `after_script` runs even when the build fails, and the last `script` line does not.
     - rm -f /tmp/gitlab_npm_token

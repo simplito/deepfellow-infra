@@ -1,4 +1,3 @@
-Apply
 # Ignore all files and directories by default
 *
 
@@ -39,8 +38,9 @@ static/tray-icon@2x.png
 # Include specific pyproject files
 !uv.lock
 
-# Include license
-LICENSE.md
+# Include the license and the third-party notices, which every copy of the image must carry
+!LICENSE
+!THIRD_PARTY.md
 
 !webui/
 webui/dist
