@@ -35,6 +35,11 @@ const FACT_BASED_ESTIMATES: Record<string, FactBasedEstimate> = {
     ifItDoesNotFit:
       "If it does not fit, Infra or the engine may install it with a shorter context.",
   },
+  // Ollama starts a model at the context of the instance whatever the model offers, so it has no shorter one to fall back to.
+  ollama: {
+    gpuContext: "the context of the instance",
+    cpuContext: "the context of the instance",
+  },
 };
 
 /**

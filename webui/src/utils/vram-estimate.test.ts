@@ -72,7 +72,29 @@ describe("vramEstimateTooltip", () => {
     );
   });
 
-  it.each(["ollama", "vllm", "sglang", "ollama-external", "openai", undefined])(
+  it("says that Ollama is at the context of the instance", () => {
+    const { text } = vramEstimateTooltip("ollama", false);
+    expect(text).toContain(
+      "Memory the model needs at the context of the instance",
+    );
+    expect(text).toContain("GiB (binary gigabytes)");
+    expect(text).not.toContain("shorter context");
+    expect(text).not.toContain("CUDA");
+  });
+
+  it("calls the CPU figure of Ollama the working memory of the process", () => {
+    expect(vramEstimateTooltip("ollama", true).text).toContain(
+      "Working memory of the process at the context of the instance",
+    );
+  });
+
+  it("points Ollama to the docs", () => {
+    expect(vramEstimateTooltip("ollama", false).docsUrl).toBe(
+      "https://docs.deepfellow.ai/docs/latest/infra-panel#memory-estimate",
+    );
+  });
+
+  it.each(["vllm", "sglang", "ollama-external", "openai", undefined])(
     "keeps the old text and no link for %s, whose estimate is not from the catalogue facts",
     (serviceType) => {
       expect(vramEstimateTooltip(serviceType, false)).toEqual({

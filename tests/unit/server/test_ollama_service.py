@@ -19,7 +19,6 @@ from server.services.ollama_service import (
     InstalledInfo,
     LoadedModelInfo,
     ModelCapabilities,
-    ModelSize,
     OllamaModel,
     OllamaOptions,
     OllamaService,
@@ -38,7 +37,7 @@ _ARCH = ArchParams(
 
 def _make_service() -> OllamaService:
     svc = object.__new__(OllamaService)
-    svc._arch_cache = {}  # pyright: ignore[reportPrivateUsage]
+    svc._catalog_estimates = {}  # pyright: ignore[reportPrivateUsage]
     svc._capabilities_cache = {}  # pyright: ignore[reportPrivateUsage]
     svc._show_failure_at = {}  # pyright: ignore[reportPrivateUsage]
     svc._vram_cache = {}  # pyright: ignore[reportPrivateUsage]
@@ -84,84 +83,6 @@ _LLAMA3_INFO = {
 
 def _make_fetch_result(status_code: int, data: object) -> FetchResult:
     return FetchResult(status_code=status_code, data=json.dumps(data))
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_returns_arch(mock_fetch: AsyncMock):
-    mock_fetch.return_value = _make_fetch_result(200, {"model_info": _LLAMA3_INFO})
-    svc = _make_service()
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is not None
-    assert result.hidden_size == 4096
-    assert result.num_attention_heads == 32
-    assert result.num_key_value_heads == 8
-    assert result.num_hidden_layers == 32
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kv_value", [None, 0])
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_null_head_count_kv_is_not_masked(mock_fetch: AsyncMock, kv_value: int | None):
-    # Masking a missing head_count_kv as 1 would understate the KV cache by the GQA ratio,
-    # so the raw value is passed through and the calculator picks the MHA fallback.
-    info = {**_LLAMA3_INFO, "llama.attention.head_count_kv": kv_value}
-    mock_fetch.return_value = _make_fetch_result(200, {"model_info": info})
-    svc = _make_service()
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is not None
-    assert result.num_key_value_heads == kv_value
-    assert result.num_attention_heads == 32
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_cached(mock_fetch: AsyncMock):
-    cached = ArchParams(hidden_size=4096, num_attention_heads=32, num_key_value_heads=8, num_hidden_layers=32)
-    svc = _make_service()
-    svc._arch_cache[("default", "llama3:latest")] = cached  # pyright: ignore[reportPrivateUsage]
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is cached
-    mock_fetch.assert_not_called()
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_non_200_returns_none(mock_fetch: AsyncMock):
-    mock_fetch.return_value = _make_fetch_result(404, {})
-    svc = _make_service()
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_missing_critical_fields_returns_none(mock_fetch: AsyncMock):
-    mock_fetch.return_value = _make_fetch_result(200, {"model_info": {"general.architecture": "llama"}})
-    svc = _make_service()
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_arch_params_fetch_exception_returns_none(mock_fetch: AsyncMock):
-    mock_fetch.side_effect = RuntimeError("connection error")
-    svc = _make_service()
-
-    result = await svc._get_arch_params("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
-
-    assert result is None
 
 
 @pytest.mark.asyncio
@@ -231,6 +152,22 @@ async def test_get_capabilities_caches_failure_and_skips_refetch(mock_fetch: Asy
 
 @pytest.mark.asyncio
 @patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
+async def test_get_capabilities_caches_an_error_answer_as_a_failure(mock_fetch: AsyncMock):
+    """An error answer of `/api/show`, as for a model that is not pulled, is not asked for again within the window."""
+    mock_fetch.return_value = _make_fetch_result(404, {"error": "model not found"})
+    svc = _make_service()
+
+    first = await svc._get_capabilities("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
+    second = await svc._get_capabilities("default", "http://localhost:11434", "llama3:latest")  # pyright: ignore[reportPrivateUsage]
+
+    assert first.supports_vision is None
+    assert second.supports_vision is None
+    assert ("default", "llama3:latest") in svc._show_failure_at  # pyright: ignore[reportPrivateUsage]
+    mock_fetch.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
 async def test_get_capabilities_retries_after_failure_cache_expires(mock_fetch: AsyncMock):
     mock_fetch.side_effect = RuntimeError("connection refused")
     svc = _make_service()
@@ -244,196 +181,6 @@ async def test_get_capabilities_retries_after_failure_cache_expires(mock_fetch: 
 
     assert result.supports_vision is True
     assert mock_fetch.call_count == 2
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_model_sizes_returns_sizes(mock_fetch: AsyncMock):
-    mock_fetch.return_value = _make_fetch_result(
-        200,
-        {
-            "models": [
-                {
-                    "name": "llama3:latest",
-                    "size": 4 * 1024**3,
-                    "details": {"parameter_size": "8B", "quantization_level": "Q4_K_M"},
-                }
-            ]
-        },
-    )
-    svc = _make_service()
-
-    result = await svc._get_model_sizes("http://localhost:11434")  # pyright: ignore[reportPrivateUsage]
-
-    assert "llama3:latest" in result
-    model = result["llama3:latest"]
-    assert model.size_bytes == 4 * 1024**3
-    assert model.parameters == 8_000_000_000
-    assert model.bytes_weight == pytest.approx(4.85)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_model_sizes_non_200_returns_empty(mock_fetch: AsyncMock):
-    mock_fetch.return_value = _make_fetch_result(503, {})
-    svc = _make_service()
-
-    result = await svc._get_model_sizes("http://localhost:11434")  # pyright: ignore[reportPrivateUsage]
-
-    assert result == {}
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock)
-async def test_get_model_sizes_exception_returns_empty(mock_fetch: AsyncMock):
-    mock_fetch.side_effect = RuntimeError("connection error")
-    svc = _make_service()
-
-    result = await svc._get_model_sizes("http://localhost:11434")  # pyright: ignore[reportPrivateUsage]
-
-    assert result == {}
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_returns_value(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 9.5
-    svc = _make_service()
-
-    result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096
-    )
-
-    assert result == 9.5
-    assert mock_estimate.call_count == 1
-    assert mock_estimate.call_args.args == (_ARCH, 8 * 1024**3, 4096, 16, 1, None, None)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_no_arch_returns_none(mock_arch: AsyncMock):
-    mock_arch.return_value = None
-    svc = _make_service()
-
-    result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096
-    )
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_no_num_ctx_returns_none(mock_arch: AsyncMock):
-    mock_arch.return_value = _ARCH
-    svc = _make_service()
-
-    result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=None
-    )
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_custom_cache_type(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 7.0
-    svc = _make_service()
-
-    await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096, kv_cache_type="q8_0"
-    )
-
-    assert mock_estimate.call_count == 1
-    assert mock_estimate.call_args.args == (_ARCH, 8 * 1024**3, 4096, 8, 1, None, None)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_defaults_cache_type_and_num_parallel(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 7.0
-    svc = _make_service()
-
-    await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096
-    )
-
-    assert mock_estimate.call_count == 1
-    assert mock_estimate.call_args.args == (_ARCH, 8 * 1024**3, 4096, 16, 1, None, None)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_explicit_num_parallel_overrides_default(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 7.0
-    svc = _make_service()
-
-    await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096, num_parallel=2
-    )
-
-    assert mock_estimate.call_count == 1
-    assert mock_estimate.call_args.args == (_ARCH, 8 * 1024**3, 4096, 16, 2, None, None)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_quant_overhead_applied(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 9.5
-    svc = _make_service()
-
-    await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096, quantization_level="Q4_K_M"
-    )
-
-    assert mock_estimate.call_args.kwargs["overhead_factor"] == 1.02
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_env_overhead_factor_applied(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 9.5
-    svc = _make_service()
-    svc.config.ollama_vram_overhead_factor = 1.1
-
-    result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096
-    )
-
-    # no quantization_level given, so only the env margin scales the (mocked) estimate
-    assert mock_estimate.call_args.kwargs["overhead_factor"] == pytest.approx(1.0)
-    assert result == pytest.approx(9.5 * 1.1)
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.estimate_vram_gb")
-@patch("server.services.ollama_service.OllamaService._get_arch_params", new_callable=AsyncMock)
-async def test_get_vram_estimate_quant_and_env_overhead_combined(mock_arch: AsyncMock, mock_estimate: MagicMock):
-    mock_arch.return_value = _ARCH
-    mock_estimate.return_value = 9.5
-    svc = _make_service()
-    svc.config.ollama_vram_overhead_factor = 1.1
-
-    result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-        "default", "http://localhost:11434", "llama3:latest", 8 * 1024**3, num_ctx=4096, quantization_level="Q4_K_M"
-    )
-
-    # quant overhead scales the model-size portion inside estimate_vram_gb; env margin scales the result
-    assert mock_estimate.call_args.kwargs["overhead_factor"] == pytest.approx(1.02)
-    assert result == pytest.approx(9.5 * 1.1)
 
 
 @pytest.mark.asyncio
@@ -549,158 +296,6 @@ async def test_get_loaded_model_info_returns_none_on_failure(mock_fetch: AsyncMo
         result = await svc.get_loaded_model_info("default")
 
     assert result is None
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_not_loaded_returns_false_none():
-    svc = _make_service()
-
-    result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-        "default",
-        "llama3:latest",
-        4096,
-        loaded_info={},
-        sizes={},
-        base_url="http://localhost:11434",
-        num_parallel=None,
-        kv_cache_type=None,
-    )
-
-    assert result == (False, None)
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_prefers_fresh_measured_vram_over_stale_cache():
-    """A fresh measurement from this poll must win even over a previously cached (possibly stale) value."""
-    svc = _make_service()
-    svc._vram_cache[("default", "llama3:latest")] = 9.5  # stale, from an earlier estimate  # pyright: ignore[reportPrivateUsage]
-
-    with patch.object(svc, "_get_vram_estimate", new=AsyncMock(return_value=None)) as mock_estimate:
-        result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default",
-            "llama3:latest",
-            4096,
-            loaded_info={"llama3:latest": LoadedModelInfo(context_length=4096, vram_gb=4.7)},
-            sizes={},
-            base_url="http://localhost:11434",
-            num_parallel=None,
-            kv_cache_type=None,
-        )
-
-    assert result == (True, 4.7)
-    assert svc._vram_cache[("default", "llama3:latest")] == 4.7  # pyright: ignore[reportPrivateUsage]
-    mock_estimate.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_measured_zero_is_used_not_treated_as_missing():
-    """size_vram: 0 (vram_gb=0.0) must be reported and cached as 0.0, not fall through to the estimate."""
-    svc = _make_service()
-
-    with patch.object(svc, "_get_vram_estimate", new=AsyncMock(return_value=9.5)) as mock_estimate:
-        result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default",
-            "llama3:latest",
-            4096,
-            loaded_info={"llama3:latest": LoadedModelInfo(context_length=4096, vram_gb=0.0)},
-            sizes={},
-            base_url="http://localhost:11434",
-            num_parallel=None,
-            kv_cache_type=None,
-        )
-
-    assert result == (True, 0.0)
-    mock_estimate.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_uses_cached_estimate_when_no_fresh_measurement():
-    svc = _make_service()
-    svc._vram_cache[("default", "llama3:latest")] = 4.7  # pyright: ignore[reportPrivateUsage]
-
-    with patch.object(svc, "_get_vram_estimate", new=AsyncMock(return_value=9.5)) as mock_estimate:
-        result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default",
-            "llama3:latest",
-            4096,
-            loaded_info={"llama3:latest": LoadedModelInfo(context_length=4096, vram_gb=None)},
-            sizes={},
-            base_url="http://localhost:11434",
-            num_parallel=None,
-            kv_cache_type=None,
-        )
-
-    assert result == (True, 4.7)
-    mock_estimate.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_falls_back_to_estimate_when_not_cached():
-    svc = _make_service()
-    sizes = {"llama3:latest": ModelSize(8 * 1024**3, 8_000_000_000, 4.85, "Q4_K_M")}
-
-    with patch.object(svc, "_get_vram_estimate", new=AsyncMock(return_value=9.5)) as mock_estimate:
-        result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default",
-            "llama3:latest",
-            4096,
-            loaded_info={"llama3:latest": LoadedModelInfo(context_length=4096, vram_gb=None)},
-            sizes=sizes,
-            base_url="http://localhost:11434",
-            num_parallel=2,
-            kv_cache_type="q8_0",
-        )
-
-    assert result == (True, 9.5)
-    assert mock_estimate.call_count == 1
-    assert mock_estimate.call_args.args == (
-        "default",
-        "http://localhost:11434",
-        "llama3:latest",
-        8 * 1024**3,
-        4096,
-        8_000_000_000,
-        4.85,
-        2,
-        "Q4_K_M",
-    )
-    assert mock_estimate.call_args.kwargs == {"kv_cache_type": "q8_0"}
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_uses_model_context_as_fallback():
-    svc = _make_service()
-
-    with patch.object(svc, "_get_vram_estimate", new=AsyncMock(return_value=5.0)) as mock_estimate:
-        result = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default",
-            "llama3:latest",
-            8192,
-            loaded_info={"llama3:latest": LoadedModelInfo(context_length=0, vram_gb=None)},
-            sizes={},
-            base_url="http://localhost:11434",
-            num_parallel=None,
-            kv_cache_type=None,
-        )
-
-    assert result == (True, 5.0)
-    assert mock_estimate.call_args.args[4] == 8192
-
-
-@pytest.mark.asyncio
-async def test_arch_cache_separate_per_instance():
-    arch_a = ArchParams(hidden_size=4096, num_attention_heads=32, num_key_value_heads=8, num_hidden_layers=32)
-    arch_b = ArchParams(hidden_size=2048, num_attention_heads=16, num_key_value_heads=4, num_hidden_layers=16)
-    svc = _make_service()
-    svc._arch_cache[("instance-a", "llama3:latest")] = arch_a  # pyright: ignore[reportPrivateUsage]
-    svc._arch_cache[("instance-b", "llama3:latest")] = arch_b  # pyright: ignore[reportPrivateUsage]
-
-    result_a = svc._arch_cache.get(("instance-a", "llama3:latest"))  # pyright: ignore[reportPrivateUsage]
-    result_b = svc._arch_cache.get(("instance-b", "llama3:latest"))  # pyright: ignore[reportPrivateUsage]
-
-    assert result_a is arch_a
-    assert result_b is arch_b
-    assert result_a is not result_b
 
 
 @pytest.mark.asyncio

@@ -18,9 +18,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from scripts.get_llamacpp_models import (
-    HEADER_READ_SIZES,
-    MAX_CONSECUTIVE_HEADER_FAILURES,
-    HeaderFetchError,
     HeadersStoppedError,
     attach_facts,
     build_entries,
@@ -43,6 +40,7 @@ from scripts.get_llamacpp_models import (
     read_gguf_facts,
     size_label,
 )
+from scripts.utils.gguf_remote import HEADER_READ_SIZES, MAX_CONSECUTIVE_HEADER_FAILURES, HeaderFetchError, read_gguf_header
 from scripts.utils.hf_common import DEFAULT_MODEL_DETAIL_CACHE_DIR
 from server.models.registries import GgufFileFacts, GgufStructure, LlamacppRegistry, LlamacppRegistryEntry
 from tests.unit.utils.gguf_builder import build_gguf_header
@@ -911,8 +909,28 @@ async def test_read_gguf_facts_raises_when_the_server_cannot_be_reached() -> Non
 async def test_read_gguf_facts_is_none_for_a_file_the_server_refuses_to_give(status: int) -> None:
     error = aiohttp.ClientResponseError(MagicMock(), (), status=status)
 
-    with patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=error)):
+    with patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=error)):
         assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 403])
+async def test_a_strict_header_read_raises_on_a_client_error_that_is_not_a_missing_file(status: int) -> None:
+    error = aiohttp.ClientResponseError(MagicMock(), (), status=status)
+
+    with (
+        patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=error)),
+        pytest.raises(HeaderFetchError, match=f"HTTP {status}"),
+    ):
+        await read_gguf_header(MagicMock(), "https://registry.example/v2/m/blobs/sha256:abc", strict_client_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_a_strict_header_read_is_none_for_a_missing_file() -> None:
+    error = aiohttp.ClientResponseError(MagicMock(), (), status=404)
+
+    with patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=error)):
+        assert await read_gguf_header(MagicMock(), "https://registry.example/v2/m/blobs/sha256:abc", strict_client_errors=True) is None
 
 
 @pytest.mark.asyncio
@@ -921,7 +939,7 @@ async def test_read_gguf_facts_raises_when_the_server_is_limiting_or_failing(sta
     error = aiohttp.ClientResponseError(MagicMock(), (), status=status)
 
     with (
-        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=error)),
+        patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=error)),
         pytest.raises(HeaderFetchError, match=f"HTTP {status}"),
     ):
         await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
@@ -930,7 +948,7 @@ async def test_read_gguf_facts_raises_when_the_server_is_limiting_or_failing(sta
 @pytest.mark.asyncio
 async def test_read_gguf_facts_raises_when_the_size_of_the_file_is_not_stated() -> None:
     with (
-        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(return_value=(b"GGUF", None))),
+        patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(return_value=(b"GGUF", None))),
         pytest.raises(HeaderFetchError, match="does not state the size"),
     ):
         await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
@@ -946,8 +964,8 @@ async def test_read_gguf_facts_reads_again_with_a_bigger_chunk_when_the_header_i
         return blob[: end + 1], len(blob)
 
     with (
-        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
-        patch("scripts.get_llamacpp_models.HEADER_READ_SIZES", sizes),
+        patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
+        patch("scripts.utils.gguf_remote.HEADER_READ_SIZES", sizes),
     ):
         summary = await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf")
 
@@ -960,7 +978,7 @@ async def test_read_gguf_facts_is_none_when_the_whole_file_is_read_and_the_heade
     head, _ = build_gguf_header(_GGUF_METADATA, _GGUF_TENSORS)
     cut = head[:-20]
 
-    with patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(return_value=(cut, len(cut)))) as read_range:
+    with patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(return_value=(cut, len(cut)))) as read_range:
         assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
 
     assert read_range.await_count == 1
@@ -975,8 +993,8 @@ async def test_read_gguf_facts_is_none_when_the_header_is_longer_than_the_bigges
         return head[: end + 1], len(head) + 1000
 
     with (
-        patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
-        patch("scripts.get_llamacpp_models.HEADER_READ_SIZES", sizes),
+        patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock(side_effect=read)) as read_range,
+        patch("scripts.utils.gguf_remote.HEADER_READ_SIZES", sizes),
     ):
         assert await read_gguf_facts(MagicMock(), "https://huggingface.co/o/m/resolve/main/m.gguf") is None
 

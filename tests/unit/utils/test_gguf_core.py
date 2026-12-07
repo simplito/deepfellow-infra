@@ -1,20 +1,29 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import pytest
 
 from scripts.vram_validation.harness import tolerance_mib
 from server.models.registries import GgufFileFacts, GgufStructure
 from server.services.llamacpp_estimate import estimate_llamacpp
+from server.services.ollama_estimate import estimate_ollama
 from server.utils.memory_estimate.contract import MIB, MemoryEstimate, NoEstimate, UnsupportedModel
 from server.utils.memory_estimate.gguf_core import kv_cache_mib, recurrent_state_mib, weights_in_memory_mib, weights_on_gpu_mib
-from tests.unit.utils.vram_validation import GgufValidationRow, load_gguf_set
+from tests.unit.utils.vram_validation import ValidationRow, load_gguf_set, load_ollama_set
 
-# Every profile that runs on the GGUF core, with the way it turns a row of its stored set into a figure. Ollama joins in part 2.
-GGUF_PROFILES: dict[str, Callable[[GgufValidationRow], MemoryEstimate]] = {
-    "llamacpp": lambda row: estimate_llamacpp(row.structure, row.facts, on_gpu=row.on_gpu, context=row.context),
+# Every profile that runs on the GGUF core, with the rows of its stored set and the way it turns a row into a figure.
+GGUF_PROFILES: dict[str, tuple[Callable[[], Sequence[ValidationRow[Any]]], Callable[[Any], MemoryEstimate]]] = {
+    "llamacpp": (
+        lambda: load_gguf_set("llamacpp").rows,
+        lambda row: estimate_llamacpp(row.structure, row.facts, on_gpu=row.on_gpu, context=row.context),
+    ),
+    "ollama": (
+        lambda: load_ollama_set().rows,
+        lambda row: estimate_ollama(row.structure, row.facts, on_gpu=row.on_gpu, host_cpu=row.host_cpu, context=row.context),
+    ),
 }
 
 
@@ -35,9 +44,12 @@ def _facts(**overrides: object) -> GgufFileFacts:
     return GgufFileFacts.model_validate({**fields, **overrides})
 
 
-@pytest.mark.parametrize(("engine", "estimate"), GGUF_PROFILES.items())
-def test_every_row_of_the_stored_set_is_within_the_tolerance(engine: str, estimate: Callable[[GgufValidationRow], MemoryEstimate]) -> None:
-    rows = load_gguf_set(engine).rows
+@pytest.mark.parametrize(("engine", "profile"), GGUF_PROFILES.items())
+def test_every_row_of_the_stored_set_is_within_the_tolerance(
+    engine: str, profile: tuple[Callable[[], Sequence[ValidationRow[Any]]], Callable[[Any], MemoryEstimate]]
+) -> None:
+    load_rows, estimate = profile
+    rows = load_rows()
 
     outside = [
         (row.model, row.group, round((figure.mib or 0) - row.measured_mib))

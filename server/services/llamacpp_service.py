@@ -70,7 +70,7 @@ from server.utils.core import (
     try_parse_pydantic,
 )
 from server.utils.files import get_gguf_context_window
-from server.utils.hardware import GpuInfo, HardwarePartInfo, IntelGpuInfo, NvidiaGpuInfo
+from server.utils.hardware import GpuInfo, HardwarePartInfo, IntelGpuInfo, NvidiaGpuInfo, runs_on_nvidia_gpus
 from server.utils.loading import Progress
 from server.utils.logger import logger
 from server.utils.model_downloader import track_download_progress
@@ -536,10 +536,7 @@ class LLamacppService(Base2Service[InstalledInfo, DownloadedInfo]):
             # Polled every few seconds, so debug: a broken estimate must not break the model list.
             logger.debug("Cannot tell the hardware of llama.cpp instance %r", instance, exc_info=True)
             return None
-        gpus = [part for part in hardware if isinstance(part, GpuInfo)]
-        if not gpus:
-            return False
-        return True if all(isinstance(gpu, NvidiaGpuInfo) for gpu in gpus) else None
+        return runs_on_nvidia_gpus(hardware)
 
     def _get_catalog_estimate(self, instance: str, model_id: str, on_gpu: bool | None = None) -> float | None:
         """Return the memory estimate in GiB of a catalogue model from the facts stored with its entry, or None when there is none.

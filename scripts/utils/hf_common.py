@@ -52,7 +52,9 @@ def classify_hf_error(exc: Exception) -> HfErrorKind:
     return HfErrorKind.UNAVAILABLE
 
 
-async def get_json_with_retry(session: aiohttp.ClientSession, url: str, params: dict[str, str], max_retries: int = 8) -> Any:  # noqa: ANN401
+async def get_json_with_retry(
+    session: aiohttp.ClientSession, url: str, params: dict[str, str], max_retries: int = 8, headers: dict[str, str] | None = None
+) -> Any:  # noqa: ANN401
     """GET url as JSON, retrying with backoff when HuggingFace rate-limits (429) or errors transiently (5xx).
 
     The default `max_retries`/backoff cap are sized for anonymous (unauthenticated) requests, whose
@@ -60,7 +62,7 @@ async def get_json_with_retry(session: aiohttp.ClientSession, url: str, params: 
     calls has exhausted it — a handful of quick retries capped at 30s wasn't enough to ride that out.
     """
     for attempt in range(max_retries):
-        async with session.get(url, params=params) as resp:
+        async with session.get(url, params=params, headers=headers) as resp:
             try:
                 resp.raise_for_status()
             except aiohttp.ClientResponseError as exc:

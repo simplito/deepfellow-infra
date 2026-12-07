@@ -42,6 +42,7 @@ from server.models.models import (
     RetrieveModelOut,
     UninstallModelIn,
 )
+from server.models.registries import GgufStructure, OllamaFileFacts
 from server.models.services import (
     CatalogRefreshOut,
     InstallServiceIn,
@@ -60,6 +61,7 @@ from server.services.base2_service import (
     ModelConfig,
     container_internet_access_field,
 )
+from server.services.ollama_estimate import default_context, estimate_ollama, host_cpu_family
 from server.utils.core import (
     CommandFailedError,
     DownloadedPacket,
@@ -75,7 +77,7 @@ from server.utils.core import (
     try_parse_pydantic,
 )
 from server.utils.files import detect_context_window_from_path
-from server.utils.hardware import GpuInfo, HardwarePartInfo, IntelGpuInfo
+from server.utils.hardware import GpuInfo, HardwarePartInfo, IntelGpuInfo, get_vram_gb, runs_on_nvidia_gpus
 from server.utils.loading import Progress
 from server.utils.logger import logger
 from server.utils.model_downloader import track_download_progress
@@ -100,15 +102,7 @@ from server.utils.ollama_registry import (
 from server.utils.ollama_tokenizer import OllamaTokenizers
 from server.utils.registry_client import image_without_registry_prefix, registry_for
 from server.utils.size_fetcher import fetch_ollama_ref_bytes, fmt_size
-from server.utils.vram_calculator import (
-    GGUF_QUANTS,
-    GIB,
-    ArchParams,
-    estimate_vram_gb,
-    get_quant_overhead,
-    parse_cache_type_bits,
-    parse_parameter_count,
-)
+from server.utils.vram_calculator import GIB
 
 _PROGRESS_LOG_STEP = 0.1  # log every ~10% of progress so the console isn't flooded with updates
 _WARMTH_POLL_INTERVAL_SECONDS = 15  # matches the staleness already tolerated for the UI's loaded-model display
@@ -154,6 +148,10 @@ class OllamaModel(BaseModel):
     custom: CustomModelId | None = None
     modelfile: str | None = None
     quantization: Quantization | Literal[""] | None = None
+    # What the memory estimate reads from the model, stored with the catalogue by the release build. None for a custom model and for an
+    # entry that has no facts (added by a user's refresh, or not read): such a model gets no estimate.
+    structure: GgufStructure | None = None
+    facts: OllamaFileFacts | None = None
 
 
 class OllamaCustomModel(BaseModel):
@@ -169,6 +167,8 @@ class OllamaRegistryEntry(TypedDict):
     size: str
     hash: str
     context: int | None
+    structure: NotRequired[dict[str, Any]]
+    facts: NotRequired[dict[str, Any]]
 
 
 class OllamaRegistry(TypedDict):
@@ -193,6 +193,8 @@ def _read_models() -> dict[str, OllamaModel]:
                 quantization=tag.get("quantization", ""),
                 hash=tag["hash"],
                 context=tag["context"],
+                structure=GgufStructure.model_validate(tag["structure"]) if "structure" in tag else None,
+                facts=OllamaFileFacts.model_validate(tag["facts"]) if "facts" in tag else None,
             )
         for tag in registry["embeddings"]:
             map[tag["name"]] = OllamaModel(
@@ -332,13 +334,6 @@ class OllamaModelFile:
         return OllamaModelFile(lines)
 
 
-class ModelSize(NamedTuple):
-    size_bytes: int
-    parameters: int | None
-    bytes_weight: float | None
-    quantization_level: str | None = None
-
-
 class LoadedModelInfo(NamedTuple):
     context_length: int
     vram_gb: float | None
@@ -361,12 +356,12 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
     models: dict[str, dict[str, OllamaModel]]
     _dynamic_models: dict[str, OllamaModel]
     default_context_length: int
-    _arch_cache: dict[tuple[str, str], ArchParams]
+    _catalog_estimates: dict[tuple[str, bool, int], float | None]
     _capabilities_cache: dict[tuple[str, str], ModelCapabilities]
     _show_failure_at: dict[tuple[str, str], float]
     """Monotonic timestamp of the last failed `/api/show` fetch, keyed like `_capabilities_cache`.
 
-    Lets `_get_capabilities`/`_get_arch_params` skip re-hitting a down/hung instance for
+    Lets `_get_capabilities` skip re-hitting a down/hung instance for
     `_SHOW_FAILURE_CACHE_SECONDS` instead of retrying on every call.
     """
     _vram_cache: dict[tuple[str, str], float]
@@ -394,7 +389,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         self._dynamic_models = {}
         self.load_default_models("default")
         self.default_context_length = self.get_default_context_value()
-        self._arch_cache = {}
+        self._catalog_estimates = {}
         self._capabilities_cache = {}
         self._show_failure_at = {}
         self._vram_cache = {}
@@ -640,7 +635,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                 ModelConfig(
                     model_id=x.id,
                     options=x.options,
-                    definition=self.models[instance][x.id].model_dump(mode="json")
+                    definition=self.models[instance][x.id].model_dump(mode="json", exclude={"structure", "facts"})
                     if x.id in self.models[instance]
                     else self._get_persisted_model_definition(instance, x.id),
                 )
@@ -936,11 +931,9 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         del self.models[instance][parsed.id]
 
     async def _fetch_show_info(self, instance: str, base_url: str, model_name: str) -> None:
-        """Fetch `/api/show` once and populate both the arch-params and capabilities caches from it.
+        """Fetch `/api/show` once and populate the capabilities cache from it.
 
-        Kept as a single POST shared by `_get_arch_params` and `_get_capabilities` so callers that
-        need both (e.g. the VRAM estimate path plus capability detection) don't double-fetch. A
-        bounded timeout keeps a down/hung instance from stalling callers on aiohttp's 300s default;
+        A bounded timeout keeps a down/hung instance from stalling callers on aiohttp's 300s default;
         a failure is remembered for `_SHOW_FAILURE_CACHE_SECONDS` so repeated lookups within that
         window don't keep re-hitting the network.
         """
@@ -951,18 +944,6 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                 self._show_failure_at[cache_key] = time.monotonic()
                 return
             data = json.loads(result.data)
-            info = data.get("model_info", {})
-            arch = info.get("general.architecture", "")
-            params = ArchParams(
-                hidden_size=info.get(f"{arch}.embedding_length") or 0,
-                num_attention_heads=info.get(f"{arch}.attention.head_count") or 1,
-                num_key_value_heads=info.get(f"{arch}.attention.head_count_kv"),
-                num_hidden_layers=info.get(f"{arch}.block_count") or 0,
-                sliding_window=info.get(f"{arch}.attention.sliding_window"),
-            )
-
-            if params.hidden_size and params.num_hidden_layers:
-                self._arch_cache[cache_key] = params
 
             # Modern Ollama reports a top-level "capabilities" list (e.g. ["completion", "vision",
             # "tools"]). When present it's authoritative for vision support; Ollama doesn't publicly
@@ -983,18 +964,6 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         failed_at = self._show_failure_at.get(cache_key)
         return failed_at is not None and time.monotonic() - failed_at < _SHOW_FAILURE_CACHE_SECONDS
 
-    async def _get_arch_params(self, instance: str, base_url: str, model_name: str) -> ArchParams | None:
-        """Fetch architecture parameters for a model from the Ollama /api/show endpoint.
-
-        Results are cached by (instance, model_name) to avoid cross-instance contamination.
-        Returns None if the request fails or the response is missing critical fields.
-        """
-        cache_key = (instance, model_name)
-        if cache_key not in self._arch_cache and not self._show_recently_failed(cache_key):
-            await self._fetch_show_info(instance, base_url, model_name)
-
-        return self._arch_cache.get(cache_key)
-
     async def _get_capabilities(self, instance: str, base_url: str, model_name: str) -> ModelCapabilities:
         """Return resolved modality support for a model, fetching/caching via `/api/show` if needed."""
         cache_key = (instance, model_name)
@@ -1003,56 +972,68 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
 
         return self._capabilities_cache.get(cache_key, ModelCapabilities())
 
-    async def _get_model_sizes(self, base_url: str) -> dict[str, ModelSize]:
-        """Return {model_name: ModelSize} for all models known to the Ollama instance."""
-        with suppress(Exception):
-            result = await fetch_from(f"{base_url}/api/tags")
-            if result.status_code == 200:
-                return {
-                    model["name"]: ModelSize(
-                        model.get("size", 0),
-                        parse_parameter_count(details.get("parameter_size", "")),
-                        GGUF_QUANTS.get(details.get("quantization_level", "")),
-                        details.get("quantization_level"),
-                    )
-                    for model in json.loads(result.data).get("models", [])
-                    for details in (model.get("details", {}),)
-                }
+    def _instance_runs_on_gpu(self, instance: str) -> bool | None:
+        """Return whether the instance runs on a GPU, or None when its hardware cannot be told.
 
-        return {}
-
-    async def _get_vram_estimate(
-        self,
-        instance: str,
-        base_url: str,
-        model_name: str,
-        size_bytes: int,
-        num_ctx: int | None = None,
-        parameters: int | None = None,
-        bytes_weight: float | None = None,
-        num_parallel: int | None = None,
-        quantization_level: str | None = None,
-        *,
-        kv_cache_type: str | None = None,
-    ) -> float | None:
-        arch = await self._get_arch_params(instance, base_url, model_name)
-
-        if arch is None or num_ctx is None:
-            return None
-
+        The estimate was measured on NVIDIA cards (CUDA) only, so an instance on a GPU of another make gets no figure.
+        """
         try:
-            cache_bit = parse_cache_type_bits(kv_cache_type or _DEFAULT_KV_CACHE_TYPE)
-            num_parallel = num_parallel or _DEFAULT_NUM_PARALLEL
-            quant_overhead = get_quant_overhead(quantization_level)
-            env_margin = self.config.ollama_vram_overhead_factor
-            estimate = estimate_vram_gb(
-                arch, size_bytes, num_ctx, cache_bit, num_parallel, parameters, bytes_weight, overhead_factor=quant_overhead
-            )
-            return round(estimate * env_margin, 2) if estimate is not None else None
+            hardware = self.get_specified_hardware_parts(self.get_instance_installed_info(instance).parsed_options.hardware)
         except Exception:
-            # Polled every few seconds per model, so debug — a broken estimate must not break the model list.
-            logger.debug("VRAM estimate failed for Ollama model %r on instance %r (arch=%r)", model_name, instance, arch, exc_info=True)
+            # Polled every few seconds, so debug: a broken estimate must not break the model list.
+            logger.debug("Cannot tell the hardware of Ollama instance %r", instance, exc_info=True)
             return None
+        return runs_on_nvidia_gpus(hardware)
+
+    def _estimate_context(self, instance: str) -> int | None:
+        """Return the context the instance starts models with, or None when it is set up in a way the estimate was not measured for.
+
+        Measured: one parallel request, the f16 KV cache, and flash attention left to Ollama. Parallel requests multiply the context of the
+        cache, a quantized cache changes its size, and flash attention off brings back the attention scores (Qwen2.5-1.5B at 32768 tokens:
+        +656 MiB), so an instance that sets any of them gets no figure. Unset, the context is the one Ollama takes from the VRAM of the GPUs
+        the instance gets, not of the host (a CPU instance, or one on a single card of a bigger host, starts at 4096).
+        """
+        try:
+            options = self.get_instance_installed_info(instance).parsed_options
+            hardware = self.get_specified_hardware_parts(options.hardware)
+        except Exception:
+            # Polled every few seconds, so debug: a broken estimate must not break the model list.
+            logger.debug("Cannot read the options and the hardware of Ollama instance %r", instance, exc_info=True)
+            return None
+        if (
+            options.num_parallel not in (None, 1)
+            or options.kv_cache_type not in ("", _DEFAULT_KV_CACHE_TYPE)
+            or options.is_flash_attention is False
+        ):
+            return None
+        return options.context_length or default_context(sum(get_vram_gb(part.vram) for part in hardware if isinstance(part, GpuInfo)))
+
+    def _catalog_estimate(self, instance: str, model_id: str) -> float | None:
+        """Return the memory estimate in GiB of a catalogue model from the facts stored with its entry, or None when there is none.
+
+        It is the need of the instance as it was installed: the context it starts models with (the default of Ollama for its GPUs unless
+        the instance sets one) and one parallel request, up to the contexts that were measured (see `ollama_estimate`). It needs no request,
+        so it is also the figure of a model that is not pulled.
+        """
+        model = self.models.get(instance, {}).get(model_id)
+        if model is None or model.structure is None or model.facts is None:
+            return None
+        context = self._estimate_context(instance)
+        on_gpu = self._instance_runs_on_gpu(instance)
+        if context is None or on_gpu is None:
+            return None
+        key = (model_id, on_gpu, context)
+        if key not in self._catalog_estimates:
+            host_cpu = host_cpu_family(avx512=self.hardware.cpu.avx512, avx2=self.hardware.cpu.avx2)
+            try:
+                self._catalog_estimates[key] = estimate_ollama(
+                    model.structure, model.facts, on_gpu=on_gpu, host_cpu=host_cpu, context=context
+                ).gib
+            except Exception:
+                logger.debug("Memory estimate failed for Ollama model %r", model_id, exc_info=True)
+                self._catalog_estimates[key] = None
+        gib = self._catalog_estimates[key]
+        return None if gib is None else round(gib * self.config.ollama_vram_overhead_factor, 2)
 
     def _start_warmth_poll_task(self, instance: str) -> None:
         """Start (or restart) the background task that syncs registry warm state from Ollama's `/api/ps`."""
@@ -1141,45 +1122,19 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
             self._ps_query_failing.add(instance)
             logger.warning(message, instance, *args, exc_info=exc_info)
 
-    def _effective_context(self, model_context: int | None, parsed_options: OllamaOptions) -> int:
-        """Return the context Ollama runs with for an idle model: native window capped by the service context."""
-        service_context = parsed_options.context_length or self.default_context_length
-        return self.get_default_context_window(model_context, service_context)
-
-    async def _resolve_vram_info(
-        self,
-        instance: str,
-        ollama_name: str,
-        model_context: int | None,
-        loaded_info: dict[str, LoadedModelInfo],
-        sizes: dict[str, ModelSize],
-        base_url: str,
-        num_parallel: int | None,
-        kv_cache_type: str | None,
+    def _resolve_vram_info(
+        self, instance: str, model_id: str, ollama_name: str, loaded_info: dict[str, LoadedModelInfo]
     ) -> tuple[bool, float | None]:
-        """Return (is_loaded, vram_estimate_gb) for a model.
+        """Return (is_loaded, vram_estimate_gb) for an installed model.
 
         For loaded models, prefers Ollama's own live-measured VRAM usage (from loaded_info);
-        falls back to a calculated estimate when Ollama doesn't report a measurement.
+        falls back to the estimate of the catalogue entry when Ollama doesn't report a measurement.
         """
         cache_key = (instance, ollama_name)
         loaded = loaded_info.get(ollama_name)
         if loaded is None:
             self._vram_cache.pop(cache_key, None)
-            size_bytes, parameters, bpw, quantization_level = sizes.get(ollama_name, ModelSize(0, None, None, None))
-            vram_estimate = await self._get_vram_estimate(
-                instance,
-                base_url,
-                ollama_name,
-                size_bytes,
-                model_context,
-                parameters,
-                bpw,
-                num_parallel,
-                quantization_level,
-                kv_cache_type=kv_cache_type,
-            )
-            return False, vram_estimate
+            return False, self._catalog_estimate(instance, model_id)
 
         if loaded.vram_gb is not None:
             self._vram_cache[cache_key] = loaded.vram_gb
@@ -1188,21 +1143,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         if cache_key in self._vram_cache:
             return True, self._vram_cache[cache_key]
 
-        num_ctx = loaded.context_length or model_context
-        size_bytes, parameters, bpw, quantization_level = sizes.get(ollama_name, ModelSize(0, None, None, None))
-        vram_estimate = await self._get_vram_estimate(
-            instance,
-            base_url,
-            ollama_name,
-            size_bytes,
-            num_ctx,
-            parameters,
-            bpw,
-            num_parallel,
-            quantization_level,
-            kv_cache_type=kv_cache_type,
-        )
-
+        vram_estimate = self._catalog_estimate(instance, model_id)
         if vram_estimate is not None:
             self._vram_cache[cache_key] = vram_estimate
 
@@ -1223,7 +1164,6 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
 
             info = self.get_instance_installed_info(instance_name)
             loaded_info = await self._get_loaded_models(instance_name)
-            sizes = await self._get_model_sizes(info.base_url)
 
             for model_id, model in instance_models.items():
                 if model_id in info.models:
@@ -1239,16 +1179,9 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                     if model_id in info.models and loaded_info is not None:
                         capabilities = await self._get_capabilities(instance_name, info.base_url, ollama_name)
                     if loaded_info is not None and model_id in info.models:
-                        is_loaded, vram_estimate = await self._resolve_vram_info(
-                            instance_name,
-                            ollama_name,
-                            self._effective_context(model.context, info.parsed_options),
-                            loaded_info,
-                            sizes,
-                            info.base_url,
-                            info.parsed_options.num_parallel,
-                            info.parsed_options.kv_cache_type,
-                        )
+                        is_loaded, vram_estimate = self._resolve_vram_info(instance_name, model_id, ollama_name, loaded_info)
+                    else:
+                        vram_estimate = self._catalog_estimate(instance_name, model_id)
                     out_list.append(
                         RetrieveModelOut(
                             id=model_id,
@@ -1282,7 +1215,6 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         model = self.models[instance][model_id]
         installed = info.models[model_id].get_info() if model_id in info.models else self._get_model_installed_info(instance, model_id)
         loaded_info = await self._get_loaded_models(instance)
-        sizes = await self._get_model_sizes(info.base_url)
         is_loaded: bool | None = None
         vram_estimate: float | None = None
         capabilities = ModelCapabilities()
@@ -1290,16 +1222,9 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         if model_id in info.models and loaded_info is not None:
             capabilities = await self._get_capabilities(instance, info.base_url, ollama_name)
         if loaded_info is not None:
-            is_loaded, vram_estimate = await self._resolve_vram_info(
-                instance,
-                ollama_name,
-                self._effective_context(model.context, info.parsed_options),
-                loaded_info,
-                sizes,
-                info.base_url,
-                info.parsed_options.num_parallel,
-                info.parsed_options.kv_cache_type,
-            )
+            is_loaded, vram_estimate = self._resolve_vram_info(instance, model_id, ollama_name, loaded_info)
+        else:
+            vram_estimate = self._catalog_estimate(instance, model_id)
         return RetrieveModelOut(
             id=model_id,
             service=self.get_id(instance),
@@ -1694,10 +1619,8 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         # for a custom-context install, see below), not `model_id` - evict both so a previous
         # install's real cache entry doesn't survive as stale data for the new one.
         previous_internal_name = info.models[model_id].internal_name if model_id in info.models else None
-        self._arch_cache.pop((instance, model_id), None)
         self._capabilities_cache.pop((instance, model_id), None)
         if previous_internal_name and previous_internal_name != model_id:
-            self._arch_cache.pop((instance, previous_internal_name), None)
             self._capabilities_cache.pop((instance, previous_internal_name), None)
 
         if not self.models.get(instance):
@@ -1938,10 +1861,8 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         # Cache entries are written under the resolved internal name (`ollama_name`), not
         # `model_id` - evict both so a custom-context install's real cache entry doesn't survive
         # as stale data (e.g. serving wrong capabilities after a tag change and reinstall).
-        self._arch_cache.pop((instance, model_id), None)
         self._capabilities_cache.pop((instance, model_id), None)
         if ollama_name != model_id:
-            self._arch_cache.pop((instance, ollama_name), None)
             self._capabilities_cache.pop((instance, ollama_name), None)
 
         if options.purge and model_id in self.models_downloaded:

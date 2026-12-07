@@ -1813,7 +1813,7 @@ async def test_refresh_catalog_carries_facts_over_reads_no_header_and_leaves_a_n
             patch("server.services.llamacpp_service.model_catalog_refresh.catalog_refresh_supported", True),
             patch("server.services.llamacpp_service.get_main_dir", return_value=tmp_path),
             patch("server.services.llamacpp_service.fetch_llamacpp_entries", new=AsyncMock(return_value=fetched)),
-            patch("scripts.get_llamacpp_models.get_range_with_retry", new=AsyncMock()) as read_header,
+            patch("scripts.utils.gguf_remote.get_range_with_retry", new=AsyncMock()) as read_header,
         ):
             promise = await svc.refresh_catalog()
             await promise.wait()
