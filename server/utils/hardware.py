@@ -7,6 +7,7 @@ import asyncio
 import os
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,8 @@ class HardwarePartInfo:
 class CpuInfo(HardwarePartInfo):
     model: str
     avx512: bool
+    # Every AVX-512 CPU has AVX2. The default makes a CPU built by hand a modern x86 one; `get_cpu_info` reads the flags.
+    avx2: bool = True
 
 
 @dataclass
@@ -77,6 +80,17 @@ class IntelGpuInfo(GpuInfo):
         return f"{self.name}{f' | {self.vram}' if self.vram else ''} | {self.id}"
 
 
+def runs_on_nvidia_gpus(parts: Sequence[HardwarePartInfo]) -> bool | None:
+    """Return whether hardware parts are NVIDIA GPUs only: `False` for no GPU at all, `None` for a GPU of another make or a mix.
+
+    The memory estimates were measured under CUDA, so an instance on another make of GPU gets no figure.
+    """
+    gpus = [part for part in parts if isinstance(part, GpuInfo)]
+    if not gpus:
+        return False
+    return True if all(isinstance(gpu, NvidiaGpuInfo) for gpu in gpus) else None
+
+
 def is_cpu_has_avx512() -> bool:
     """Chech if CPU supports avx512 instructions."""
     info = cpuinfo.get_cpu_info()
@@ -89,10 +103,12 @@ async def get_cpu_info() -> CpuInfo:
     """Get CPU info."""
     info = cpuinfo.get_cpu_info()
     model: str = info.get("brand_raw", "Unknown CPU")
-    avx512: bool = any(flag.startswith("avx512") for flag in info.get("flags", []))
+    flags: list[str] = info.get("flags", [])
+    avx512 = any(flag.startswith("avx512") for flag in flags)
+    avx2 = avx512 or "avx2" in flags
     if _debug_flag_enabled(DEBUG_FORCE_NO_AVX512_ENV):
         avx512 = False
-    return CpuInfo(model=model, avx512=avx512)
+    return CpuInfo(model=model, avx512=avx512, avx2=avx2)
 
 
 def convert_mib_to_gb(mib: str) -> str:

@@ -12,6 +12,7 @@ from server.utils.hardware import (
     CpuInfo,
     GpuInfo,
     Hardware,
+    HardwarePartInfo,
     IntelGpuInfo,
     NvidiaGpuInfo,
     _get_intel_gpu_name,  # pyright: ignore[reportPrivateUsage]
@@ -23,6 +24,7 @@ from server.utils.hardware import (
     get_nvidia_gpus_info,
     get_vram_gb,
     is_cpu_has_avx512,
+    runs_on_nvidia_gpus,
 )
 
 
@@ -244,12 +246,20 @@ def test_is_cpu_has_avx512(flags: dict[str, list[str]], expected: bool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("avx512", [True, False])
-async def test_get_cpu_info_avx512(avx512: bool):
-    flags = ["avx512f"] if avx512 else ["sse4_2"]
+@pytest.mark.parametrize(
+    ("flags", "avx512", "avx2"),
+    [
+        (["avx512f", "sse4_2"], True, True),
+        (["avx2", "sse4_2"], False, True),
+        (["avx512f", "avx2"], True, True),
+        (["sse4_2", "avx"], False, False),
+        ([], False, False),
+    ],
+)
+async def test_get_cpu_info_avx512_and_avx2(flags: list[str], avx512: bool, avx2: bool):
     with patch("server.utils.hardware.cpuinfo.get_cpu_info", return_value={"brand_raw": "Test CPU", "flags": flags}):
         result = await get_cpu_info()
-    assert result == CpuInfo(model="Test CPU", avx512=avx512)
+    assert result == CpuInfo(model="Test CPU", avx512=avx512, avx2=avx2)
 
 
 @pytest.mark.asyncio
@@ -260,7 +270,7 @@ async def test_get_cpu_info_debug_force_no_avx512():
     ):
         result = await get_cpu_info()
 
-    assert result == CpuInfo(model="Test CPU", avx512=False)
+    assert result == CpuInfo(model="Test CPU", avx512=False, avx2=True)
 
 
 @pytest.mark.parametrize(
@@ -610,3 +620,20 @@ async def test_get_system_stats_returns_cpu_and_ram():
     assert result.cpu_percent == 25.0
     assert result.ram_total_gb == pytest.approx(32.0, abs=0.1)
     assert result.ram_used_gb == pytest.approx(8.0, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        pytest.param([], False, id="no_part_is_no_gpu"),
+        pytest.param([CpuInfo(model="cpu", avx512=False)], False, id="a_cpu_is_no_gpu"),
+        pytest.param([NvidiaGpuInfo(name="a", vram="16 GB", id=0)], True, id="one_nvidia_card"),
+        pytest.param(
+            [NvidiaGpuInfo(name="a", vram="16 GB", id=0), NvidiaGpuInfo(name="b", vram="8 GB", id=1)], True, id="nvidia_cards_only"
+        ),
+        pytest.param([IntelGpuInfo(name="i", vram=None, id=0)], None, id="a_gpu_of_another_make"),
+        pytest.param([NvidiaGpuInfo(name="a", vram="16 GB", id=0), IntelGpuInfo(name="i", vram=None, id=0)], None, id="a_mixed_set"),
+    ],
+)
+def test_runs_on_nvidia_gpus(parts: list[HardwarePartInfo], expected: bool | None) -> None:
+    assert runs_on_nvidia_gpus(parts) is expected

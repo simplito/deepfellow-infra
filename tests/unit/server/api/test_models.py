@@ -295,6 +295,43 @@ def test_list_models_calls_manager(services_manager: MagicMock, client: TestClie
     services_manager.list_models_from_service.assert_awaited_once()
 
 
+def _model_with_estimate(model_id: str, estimate: float | None) -> RetrieveModelOut:
+    return RetrieveModelOut(
+        id=model_id,
+        service=SERVICE_ID,
+        type="llm",
+        installed=False,
+        downloaded=False,
+        size="4GB",
+        spec=ModelSpecification(fields=[]),
+        has_docker=False,
+        vram_estimate_gb=estimate,
+    )
+
+
+def test_list_models_carries_the_estimate_as_a_number_or_null(
+    services_manager: MagicMock, client: TestClient, auth_header: dict[str, str]
+) -> None:
+    services_manager.list_models_from_service = AsyncMock(
+        return_value=ListModelsOut(list=[_model_with_estimate("with-figure", 1.68), _model_with_estimate("custom", None)])
+    )
+
+    resp = client.get(f"/admin/services/{SERVICE_ID}/models", headers=auth_header)
+
+    assert {m["id"]: m["vram_estimate_gb"] for m in resp.json()["list"]} == {"with-figure": 1.68, "custom": None}
+
+
+@pytest.mark.parametrize("estimate", [1.68, None])
+def test_retrieve_model_carries_the_estimate_as_a_number_or_null(
+    services_manager: MagicMock, client: TestClient, auth_header: dict[str, str], estimate: float | None
+) -> None:
+    services_manager.get_model_from_service = AsyncMock(return_value=_model_with_estimate(MODEL_ID, estimate))
+
+    resp = client.get(f"/admin/services/{SERVICE_ID}/models/_", params={"model_id": MODEL_ID}, headers=auth_header)
+
+    assert resp.json()["vram_estimate_gb"] == estimate
+
+
 def test_list_models_passes_service_id(services_manager: MagicMock, client: TestClient, auth_header: dict[str, str]) -> None:
     client.get("/admin/services/my-svc/models", headers=auth_header)
 

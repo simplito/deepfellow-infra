@@ -11,12 +11,12 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from server.models.registries import GgufFileFacts, GgufStructure
+from server.models.registries import GgufFileFacts, GgufStructure, OllamaFileFacts
 
 DATA_DIR = Path(__file__).parent / "data" / "vram_validation"
 
 
-class GgufValidationRow(BaseModel):
+class ValidationRow[Facts: GgufFileFacts](BaseModel):
     model: str
     engine: str
     image: str
@@ -30,9 +30,7 @@ class GgufValidationRow(BaseModel):
     # What was read: the GPU memory after the load, or the container limit that keeps the speed on a CPU.
     metric: str
     structure: GgufStructure
-    facts: GgufFileFacts
-    # Memory of parts outside the model file that an engine loads with it (the projector and draft layers of Ollama).
-    extra_mib: float = 0
+    facts: Facts
     source: str = Field(min_length=1)
     note: str | None = None
     measured_bracket_mib: list[float] | None = None
@@ -41,12 +39,27 @@ class GgufValidationRow(BaseModel):
     def on_gpu(self) -> bool:
         return self.hardware.startswith("gpu")
 
+    @property
+    def host_cpu(self) -> str:
+        """The CPU family the load ran on, as the repack rules of the Ollama profile name it."""
+        if "arm64" in self.hardware:
+            return "aarch64"
+        return "x86_64+avx512" if "avx512" in self.hardware else "x86_64"
 
-class GgufValidationSet(BaseModel):
+
+class ValidationSet[Facts: GgufFileFacts](BaseModel):
     engine: str
     image_version: str
-    rows: list[GgufValidationRow]
+    rows: list[ValidationRow[Facts]]
 
 
-def load_gguf_set(engine: str) -> GgufValidationSet:
-    return GgufValidationSet.model_validate_json((DATA_DIR / f"{engine}.json").read_text(encoding="utf-8"))
+GgufValidationRow = ValidationRow[GgufFileFacts]
+OllamaValidationRow = ValidationRow[OllamaFileFacts]
+
+
+def load_gguf_set(engine: str) -> ValidationSet[GgufFileFacts]:
+    return ValidationSet[GgufFileFacts].model_validate_json((DATA_DIR / f"{engine}.json").read_text(encoding="utf-8"))
+
+
+def load_ollama_set() -> ValidationSet[OllamaFileFacts]:
+    return ValidationSet[OllamaFileFacts].model_validate_json((DATA_DIR / "ollama.json").read_text(encoding="utf-8"))

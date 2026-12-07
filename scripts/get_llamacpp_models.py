@@ -15,32 +15,27 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import aiohttp
 
+from scripts.utils.gguf_remote import MAX_CONSECUTIVE_HEADER_FAILURES, Read, read_each, read_gguf_header
 from scripts.utils.hf_common import (
     DEFAULT_MODEL_DETAIL_CACHE_DIR,
     HF_API,
     get_json_with_retry,
     get_model_detail_cached,
-    get_range_with_retry,
     is_embedding,
     is_gguf,
 )
 from server.models.registries import GgufFileFacts, GgufStructure, LlamacppRegistry, LlamacppRegistryEntry
 from server.services.llamacpp_estimate import VALIDATED_ARCHITECTURES
-from server.utils.files import GgufTruncatedError, parse_gguf_header
 from server.utils.gguf_facts import summarize_gguf
 
 # ruff: noqa: T201
 
 CONCURRENCY = 10  # parallel file-listing fetch requests
 MAX_FETCH_FAILURE_RATE = 0.1  # abort instead of writing a possibly-degraded registry above this failure rate
-FACTS_CONCURRENCY = 4  # parallel header reads: each one is several MiB
-MAX_CONSECUTIVE_HEADER_FAILURES = 5  # header reads that fail in a row mean the network or a rate limit, so the build stops
-# The tensor table follows the tokenizer arrays, so a header is 6-15 MiB; a longer one is read again with a bigger chunk.
-HEADER_READ_SIZES = (16 * 2**20, 32 * 2**20, 64 * 2**20)
 SPLIT_GGUF_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 QUANT_RE = re.compile(r"(?:^|[-_.])((?:i?q\d+(?:_[a-z0-9]+)*|f16|f32|bf16))\.gguf$", re.IGNORECASE)
 
@@ -311,41 +306,13 @@ def size_label(size_bytes: int) -> str:
     return fmt_size_compact(fmt_size(size_bytes))
 
 
-class HeaderFetchError(Exception):
-    """The first bytes of a file could not be fetched (network, rate limit, no size stated), which says nothing about the file itself."""
-
-
 async def read_gguf_facts(session: aiohttp.ClientSession, url: str) -> tuple[GgufStructure, GgufFileFacts] | None:
     """Read the structure and the tensor sizes of a remote GGUF file from its first bytes, or `None` when the file has none.
 
-    Only the first bytes are fetched (a range request), never the file; a header longer than the chunk is read again with a bigger one.
-    Raises `HeaderFetchError` when the bytes could not be fetched (network, rate limit, a server error), so that the caller does not take
-    it for a file without facts; a client error such as a gated repository (401) is an answer, and the file has none.
+    Raises `HeaderFetchError` when the bytes could not be fetched (see `read_gguf_header`).
     """
-    for read_size in HEADER_READ_SIZES:
-        try:
-            data, total = await get_range_with_retry(session, url, 0, read_size - 1)
-        except aiohttp.ClientResponseError as exc:
-            if exc.status == 429 or exc.status >= 500:
-                msg = f"The header of {url} could not be fetched: HTTP {exc.status}"
-                raise HeaderFetchError(msg) from exc
-            return None  # a gated, private or removed file (401, 403, 404): the server answered, and there is nothing to read
-        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
-            msg = f"The header of {url} could not be fetched: {exc!r}"
-            raise HeaderFetchError(msg) from exc
-        if total is None:
-            msg = f"The header of {url} could not be read: the server does not state the size of the file"
-            raise HeaderFetchError(msg)
-        try:
-            header = parse_gguf_header(data, total)
-        except GgufTruncatedError:
-            if len(data) >= total:
-                return None
-            continue
-        except ValueError:
-            return None
-        return summarize_gguf(header)
-    return None
+    header = await read_gguf_header(session, url)
+    return None if header is None else summarize_gguf(header)
 
 
 def kept_facts(entry: LlamacppRegistryEntry, known: dict[str, LlamacppRegistryEntry], existing: LlamacppRegistry) -> GgufFileFacts | None:
@@ -415,7 +382,7 @@ def assign_facts(summaries: list[FileSummary], log: Callable[[str], None]) -> tu
     return structures, left_out
 
 
-type HeaderRead = tuple[GgufStructure, GgufFileFacts] | Literal["none", "failed"]
+type HeaderRead = Read[tuple[GgufStructure, GgufFileFacts]]
 
 
 class HeadersStoppedError(Exception):
@@ -429,38 +396,8 @@ class HeadersStoppedError(Exception):
 async def read_headers(
     session: aiohttp.ClientSession, entries: list[LlamacppRegistryEntry], log: Callable[[str], None]
 ) -> tuple[list[HeaderRead], bool]:
-    """Read the header of each entry, `FACTS_CONCURRENCY` at a time, and return one result per entry and whether it stopped early.
-
-    The result is the summary, `"none"` for a file that has no facts, or `"failed"` when its header could not be fetched or read, or was
-    left unread. It stops reading when `MAX_CONSECUTIVE_HEADER_FAILURES` fetches fail in a row: the network or a rate limit is down, and
-    going on would only wait for every remaining file in turn.
-    """
-    sem = asyncio.Semaphore(FACTS_CONCURRENCY)
-    failed_in_a_row = 0
-    stopped = asyncio.Event()
-
-    async def read(entry: LlamacppRegistryEntry) -> HeaderRead:
-        nonlocal failed_in_a_row
-        async with sem:
-            if stopped.is_set():
-                return "failed"
-            try:
-                summary = await read_gguf_facts(session, entry.url)
-            except HeaderFetchError as exc:
-                failed_in_a_row += 1
-                log(f"Warning: {exc}")
-                if failed_in_a_row >= MAX_CONSECUTIVE_HEADER_FAILURES:
-                    stopped.set()
-                return "failed"
-            except Exception as exc:  # one malformed file must not end a build that runs for minutes
-                failed_in_a_row = 0
-                log(f"Warning: the header of {entry.url} could not be read: {exc!r}")
-                return "failed"
-            failed_in_a_row = 0
-            return summary if summary is not None else "none"
-
-    results = await asyncio.gather(*[read(e) for e in entries])
-    return results, stopped.is_set()
+    """Read the header of each entry and return one result per entry and whether it stopped early (see `read_each`)."""
+    return await read_each(entries, lambda entry: read_gguf_facts(session, entry.url), lambda entry: entry.url, log)
 
 
 async def attach_facts(

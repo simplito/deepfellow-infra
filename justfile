@@ -189,6 +189,7 @@ replace-docker *FLAGS:
 inspector:
     npx @modelcontextprotocol/inspector node build/index.js
 
+# Refresh static/ollama-min.json, with the model facts of the memory estimate read from the GGUF headers in the registry (a long run the first time, then only for new models; --skip-facts to skip them, --retry-missing to read again the models that had none)
 get-ollama-models *FLAGS:
     uv run python -m scripts.get_ollama_models {{FLAGS}}
 

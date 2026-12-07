@@ -47,7 +47,6 @@ from server.utils.core import (
 from server.utils.docker_image_version import newest_docker_tag
 from server.utils.hardware import IntelGpuInfo, NvidiaGpuInfo
 from server.utils.ollama import GGUF_QUANTIZATION_UNSUPPORTED_MESSAGE
-from server.utils.vram_calculator import ArchParams
 from tests.unit.server.real_docker_tags import real_tags
 
 if TYPE_CHECKING:
@@ -387,24 +386,6 @@ def test_get_default_context_value(deps: dict[str, Any], vram_gb: float, expecte
 )
 def test_get_default_context_window(svc: OllamaService, model_context: int, service_context: int, expected: int) -> None:
     assert svc.get_default_context_window(model_context, service_context) == expected
-
-
-@pytest.mark.parametrize(
-    ("model_context", "service_context_length", "expected"),
-    [
-        (32768, None, 4096),
-        (32768, 4096, 4096),
-        (32768, 16384, 16384),
-        (2048, 4096, 2048),
-        (None, None, 4096),
-    ],
-)
-def test_effective_context_caps_native_window_by_runtime(
-    svc: OllamaService, model_context: int | None, service_context_length: int | None, expected: int
-) -> None:
-    parsed_options = OllamaOptions(context_length=service_context_length)
-
-    assert svc._effective_context(model_context, parsed_options) == expected  # pyright: ignore[reportPrivateUsage]
 
 
 def test_modelfile_parse_from_line() -> None:
@@ -1392,9 +1373,6 @@ async def test_install_model_evicts_cache_under_previous_internal_name(svc: Olla
     )
     svc.instances_info["default"].installed = installed
     svc.models["default"]["test-llm"] = OllamaModel(id="test-llm", size="1GB", type="llm", hash="abc", context=4096)
-    svc._arch_cache[("default", "test-llm-customcontextlength")] = ArchParams(  # pyright: ignore[reportPrivateUsage]
-        hidden_size=4096, num_attention_heads=32, num_key_value_heads=8, num_hidden_layers=32
-    )
     svc._capabilities_cache[("default", "test-llm-customcontextlength")] = ModelCapabilities(  # pyright: ignore[reportPrivateUsage]
         supports_vision=True
     )
@@ -1404,7 +1382,6 @@ async def test_install_model_evicts_cache_under_previous_internal_name(svc: Olla
         promise = await svc._install_model("default", "test-llm", InstallModelIn(spec={}))  # pyright: ignore[reportPrivateUsage]
         await promise.wait()
 
-    assert ("default", "test-llm-customcontextlength") not in svc._arch_cache  # pyright: ignore[reportPrivateUsage]
     assert ("default", "test-llm-customcontextlength") not in svc._capabilities_cache  # pyright: ignore[reportPrivateUsage]
 
 
@@ -1423,9 +1400,6 @@ async def test_uninstall_model_evicts_cache_under_internal_name(svc: OllamaServi
     )
     svc.instances_info["default"].installed = installed
     svc.models["default"]["test-llm"] = OllamaModel(id="test-llm", size="1GB", type="llm", hash="abc", context=4096)
-    svc._arch_cache[("default", "test-llm-customcontextlength")] = ArchParams(  # pyright: ignore[reportPrivateUsage]
-        hidden_size=4096, num_attention_heads=32, num_key_value_heads=8, num_hidden_layers=32
-    )
     svc._capabilities_cache[("default", "test-llm-customcontextlength")] = ModelCapabilities(  # pyright: ignore[reportPrivateUsage]
         supports_vision=True
     )
@@ -1434,7 +1408,6 @@ async def test_uninstall_model_evicts_cache_under_internal_name(svc: OllamaServi
         mock_fetch.return_value = FetchResult(status_code=200, data="")
         await svc._uninstall_model("default", "test-llm", UninstallModelIn(purge=False))  # pyright: ignore[reportPrivateUsage]
 
-    assert ("default", "test-llm-customcontextlength") not in svc._arch_cache  # pyright: ignore[reportPrivateUsage]
     assert ("default", "test-llm-customcontextlength") not in svc._capabilities_cache  # pyright: ignore[reportPrivateUsage]
 
 
@@ -3106,104 +3079,6 @@ async def test_resolve_custom_model_size_exception_in_outer_try(svc: OllamaServi
 
 
 @pytest.mark.asyncio
-async def test_resolve_vram_info_cache_hit(svc: OllamaService) -> None:
-    installed = _make_installed_info(svc)
-    svc.instances_info["default"].installed = installed
-    svc._vram_cache[("default", "llama3")] = 6.0  # pyright: ignore[reportPrivateUsage]
-    loaded_info = {"llama3": LoadedModelInfo(context_length=4096, vram_gb=None)}
-
-    is_loaded, vram = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-        "default", "llama3", None, loaded_info, {}, "http://localhost:11434", None, None
-    )
-
-    assert is_loaded is True
-    assert vram == 6.0
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_vram_estimate_none_not_cached(svc: OllamaService) -> None:
-    installed = _make_installed_info(svc)
-    svc.instances_info["default"].installed = installed
-    loaded_info = {"llama3": LoadedModelInfo(context_length=4096, vram_gb=None)}
-
-    with patch.object(svc, "_get_vram_estimate", new_callable=AsyncMock, return_value=None):
-        is_loaded, vram = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default", "llama3", None, loaded_info, {}, "http://localhost:11434", None, None
-        )
-
-    assert is_loaded is True
-    assert vram is None
-    assert ("default", "llama3") not in svc._vram_cache  # pyright: ignore[reportPrivateUsage]
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_not_loaded_returns_formula_estimate(svc: OllamaService) -> None:
-    installed = _make_installed_info(svc)
-    svc.instances_info["default"].installed = installed
-    svc._vram_cache[("default", "llama3")] = 6.0  # pyright: ignore[reportPrivateUsage]
-    loaded_info: dict[str, LoadedModelInfo] = {}  # model not in VRAM
-
-    with patch.object(svc, "_get_vram_estimate", new_callable=AsyncMock, return_value=4.5) as mock_estimate:
-        is_loaded, vram = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default", "llama3", 4096, loaded_info, {}, "http://localhost:11434", None, None
-        )
-
-    assert is_loaded is False
-    assert vram == pytest.approx(4.5)
-    assert ("default", "llama3") not in svc._vram_cache  # pyright: ignore[reportPrivateUsage]
-    mock_estimate.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_resolve_vram_info_not_loaded_estimate_none(svc: OllamaService) -> None:
-    installed = _make_installed_info(svc)
-    svc.instances_info["default"].installed = installed
-    loaded_info: dict[str, LoadedModelInfo] = {}
-
-    with patch.object(svc, "_get_vram_estimate", new_callable=AsyncMock, return_value=None):
-        is_loaded, vram = await svc._resolve_vram_info(  # pyright: ignore[reportPrivateUsage]
-            "default", "llama3", None, loaded_info, {}, "http://localhost:11434", None, None
-        )
-
-    assert is_loaded is False
-    assert vram is None
-
-
-@pytest.mark.asyncio
-@patch("server.services.ollama_service.logger")
-@patch("server.services.ollama_service.estimate_vram_gb")
-async def test_get_vram_estimate_returns_none_when_estimate_raises(
-    mock_estimate_vram_gb: MagicMock, mock_logger: MagicMock, svc: OllamaService
-) -> None:
-    arch = ArchParams(hidden_size=4096, num_attention_heads=32, num_key_value_heads=8, num_hidden_layers=32)
-    mock_estimate_vram_gb.side_effect = TypeError("unsupported operand type(s) for /: 'int' and 'NoneType'")
-
-    with patch.object(svc, "_get_arch_params", new_callable=AsyncMock, return_value=arch):
-        result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-            "default", "http://localhost:11434", "gemma4", 0, num_ctx=4096
-        )
-
-    assert result is None
-    assert mock_logger.debug.call_count == 1
-    assert mock_logger.warning.call_count == 0
-    assert "gemma4" in mock_logger.debug.call_args.args
-    assert mock_logger.debug.call_args.kwargs == {"exc_info": True}
-
-
-@pytest.mark.asyncio
-async def test_get_vram_estimate_missing_kv_heads_returns_estimate(svc: OllamaService) -> None:
-    arch = ArchParams(hidden_size=4096, num_attention_heads=32, num_key_value_heads=None, num_hidden_layers=32)
-
-    with patch.object(svc, "_get_arch_params", new_callable=AsyncMock, return_value=arch):
-        result = await svc._get_vram_estimate(  # pyright: ignore[reportPrivateUsage]
-            "default", "http://localhost:11434", "gemma4", 0, num_ctx=4096
-        )
-
-    assert result is not None
-    assert result > 0
-
-
-@pytest.mark.asyncio
 async def test_sync_warm_state_marks_loaded_model_warm(svc: OllamaService, deps: dict[str, Any]) -> None:
     installed = _make_installed_info(svc)
     installed.models["test-llm"] = ModelInstalledInfo(
@@ -3403,7 +3278,6 @@ async def test_get_model_with_loaded_info_none(svc: OllamaService) -> None:
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value=None),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
     ):
         result = await svc.get_model("default", model_id)
 
@@ -3418,7 +3292,6 @@ async def test_get_model_resolves_vram_when_loaded_info_available(svc: OllamaSer
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value={}),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
     ):
         result = await svc.get_model("default", model_id)
 
@@ -3442,7 +3315,6 @@ async def test_get_model_resolves_capabilities_when_registered(svc: OllamaServic
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value={}),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
         patch.object(svc, "_get_capabilities", new_callable=AsyncMock, return_value=ModelCapabilities(supports_vision=True)),
     ):
         result = await svc.get_model("default", model_id)
@@ -3467,7 +3339,6 @@ async def test_get_model_skips_capabilities_when_loaded_info_unavailable(svc: Ol
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value=None),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
         patch.object(svc, "_get_capabilities", new_callable=AsyncMock) as mock_capabilities,
     ):
         result = await svc.get_model("default", model_id)
@@ -3493,7 +3364,6 @@ async def test_list_models_skips_capabilities_when_loaded_info_unavailable(svc: 
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value=None),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
         patch.object(svc, "_get_capabilities", new_callable=AsyncMock) as mock_capabilities,
     ):
         result = await svc.list_models("default", ListModelsFilters())
@@ -3519,7 +3389,6 @@ async def test_list_models_resolves_vram_when_loaded_info_available(svc: OllamaS
 
     with (
         patch.object(svc, "_get_loaded_models", new_callable=AsyncMock, return_value={}),
-        patch.object(svc, "_get_model_sizes", new_callable=AsyncMock, return_value={}),
     ):
         result = await svc.list_models("default", ListModelsFilters())
 

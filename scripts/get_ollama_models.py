@@ -8,10 +8,12 @@
 Usage:
     python3 scripts/get-ollama-models.py [--cache] [--clear-cache] [--output PATH] [--concurrency N]
 
-    --cache         Re-use previously downloaded HTML files from ./ollama/
-    --clear-cache   Delete ./ollama/ cache directory and exit
-    --output        Output path (default: static/ollama-min.json)
-    --concurrency   Max parallel requests (default: 20)
+    --cache          Re-use previously downloaded HTML files from ./ollama/
+    --clear-cache    Delete ./ollama/ cache directory and exit
+    --output         Output path (default: static/ollama-min.json)
+    --concurrency    Max parallel requests (default: 20)
+    --skip-facts     Do not read the GGUF header of new or changed models (the memory estimate needs it); the stored facts stay
+    --retry-missing  Read again the models an earlier build found to have no facts
 """
 
 import argparse
@@ -20,11 +22,17 @@ import json
 import re
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 import aiofiles
 import aiohttp
+
+from scripts.utils.gguf_remote import MAX_CONSECUTIVE_HEADER_FAILURES, HeaderFetchError, Read, read_each, read_gguf_header
+from scripts.utils.hf_common import get_json_with_retry
+from server.models.registries import GgufStructure, OllamaFileFacts
+from server.utils.ollama_facts import summarize_ollama
 
 # ruff: noqa: T201
 
@@ -34,6 +42,9 @@ BASE_URL = "https://ollama.com"
 REGISTRY_URL = "https://registry.ollama.ai"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 MODEL_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.model"
+PROJECTOR_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.projector"
+DRAFT_LAYER_MEDIA_TYPE = "application/vnd.ollama.image.draft"
+MANIFEST_ACCEPT = "application/vnd.docker.distribution.manifest.v2+json"
 
 Category = Literal["embeddings", "llms", "txt2img", "decision"]
 
@@ -49,6 +60,11 @@ class ModelEntry(TypedDict):
     hash: str
     context: int | None
     modelfile: NotRequired[str]
+    # What the memory estimate reads from the model: the structure and the sizes (see `OllamaFileFacts`), as dumped by the models.
+    structure: NotRequired[dict[str, Any]]
+    facts: NotRequired[dict[str, Any]]
+    # Set when the model has no facts (not a GGUF model, or no header to read): it is not read again while its hash stays the same.
+    facts_unavailable: NotRequired[bool]
 
 
 _SIZE_RE = re.compile(r"^[\d.]+\s*[KMGT]?B$", re.IGNORECASE)
@@ -84,6 +100,14 @@ def manifest_url(name: str) -> str:
     if "/" not in path:
         path = f"library/{path}"
     return f"{REGISTRY_URL}/v2/{path}/manifests/{tag or 'latest'}"
+
+
+def blob_url(name: str, digest: str) -> str:
+    """Return the registry URL of a blob of a model name such as "nimble", "nimble:9b" or "user/model:tag"."""
+    path = name.partition(":")[0]
+    if "/" not in path:
+        path = f"library/{path}"
+    return f"{REGISTRY_URL}/v2/{path}/blobs/{digest}"
 
 
 def size_from_manifest(manifest: str) -> str:
@@ -457,6 +481,124 @@ async def fetch_extra_model(
     return category, model_path, await fill_sizes_from_manifests(session, semaphore, deduplicate_by_hash(entries), use_cache)
 
 
+async def fetch_manifest(session: aiohttp.ClientSession, name: str) -> dict[str, Any] | None:
+    """Return the registry manifest of a model, or `None` when the registry has none (404: a removed tag).
+
+    A rate limit (429) and a server error are retried with backoff, like the read of the blob. Raises `HeaderFetchError` when it could not
+    be fetched (network, a rate limit or an error that outlasted the retries, any other client error: the registry has no gated models, so
+    a 401 or 403 is a block), which says nothing about the model.
+    """
+    try:
+        manifest: dict[str, Any] = await get_json_with_retry(session, manifest_url(name), {}, headers={"Accept": MANIFEST_ACCEPT})
+    except aiohttp.ClientResponseError as exc:
+        if exc.status == 404:
+            return None
+        msg = f"The manifest of {name} could not be fetched: HTTP {exc.status}"
+        raise HeaderFetchError(msg) from exc
+    except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+        msg = f"The manifest of {name} could not be fetched: {exc!r}"
+        raise HeaderFetchError(msg) from exc
+    return manifest
+
+
+def layer_size(layers: dict[str, dict[str, Any]], media_type: str) -> int | None:
+    """Return the size of the layer of that media type, or `None` when the manifest has none."""
+    layer = layers.get(media_type)
+    return int(layer["size"]) if layer else None
+
+
+async def read_ollama_facts(session: aiohttp.ClientSession, name: str) -> tuple[GgufStructure, OllamaFileFacts] | None:
+    """Read the facts of an Ollama model, or `None` when it has no GGUF model layer.
+
+    Only the header of the model layer is fetched (a range request), never the layer; the sizes of the projector and the draft layers
+    come from the manifest. Raises `HeaderFetchError` when something could not be fetched (see `read_gguf_header`, `fetch_manifest`).
+    """
+    manifest = await fetch_manifest(session, name)
+    if manifest is None:
+        return None
+    layers: dict[str, dict[str, Any]] = {layer.get("mediaType", ""): layer for layer in manifest.get("layers", [])}
+    model_layer = layers.get(MODEL_LAYER_MEDIA_TYPE)
+    if model_layer is None:
+        return None
+    header = await read_gguf_header(session, blob_url(name, model_layer["digest"]), strict_client_errors=True)
+    if header is None:
+        return None
+    return summarize_ollama(
+        header,
+        projector_bytes=layer_size(layers, PROJECTOR_LAYER_MEDIA_TYPE),
+        draft_bytes=layer_size(layers, DRAFT_LAYER_MEDIA_TYPE),
+    )
+
+
+def facts_key(entry: ModelEntry) -> str:
+    """Return what says that a model did not change: its hash, which names the manifest (a model without one is told by name and size)."""
+    return entry["hash"] or f"{entry['name']} {entry['size']}"
+
+
+def keep_known_facts(entries: list[ModelEntry], existing: list[ModelEntry], *, retry_missing: bool) -> list[ModelEntry]:
+    """Give each entry the facts stored for the same hash and return the entries that are left to read.
+
+    A tag that points at a manifest that is already known takes its facts without a read; one known to have none is marked so and left
+    alone, unless `retry_missing` asks to read it again.
+    """
+    with_facts = {facts_key(e): e for e in existing if "facts" in e and "structure" in e}
+    without_facts = {facts_key(e) for e in existing if e.get("facts_unavailable")}
+    to_read: list[ModelEntry] = []
+    for entry in entries:
+        key = facts_key(entry)
+        if known := with_facts.get(key):
+            entry["structure"], entry["facts"] = known["structure"], known["facts"]
+        elif key in without_facts and not retry_missing:
+            entry["facts_unavailable"] = True
+        else:
+            to_read.append(entry)
+    return to_read
+
+
+class FactsStoppedError(Exception):
+    """`MAX_CONSECUTIVE_HEADER_FAILURES` fetches failed in a row, so the build stopped reading; the facts read so far are applied."""
+
+
+def apply_read(entry: ModelEntry, result: Read[tuple[GgufStructure, OllamaFileFacts]]) -> None:
+    """Store what was read for an entry: its facts, or the mark that it has none; nothing when the header could not be fetched."""
+    if isinstance(result, str):
+        if result == "none":
+            entry["facts_unavailable"] = True
+        return
+    structure, facts = result
+    entry["structure"], entry["facts"] = structure.model_dump(), facts.model_dump()
+
+
+async def read_facts(session: aiohttp.ClientSession, entries: list[ModelEntry], log: Callable[[str], None]) -> None:
+    """Read the facts of the entries, once per hash, and give them to every entry of that hash.
+
+    A model with no facts is marked so. A model whose header could not be fetched is not, so the next run reads it again. When the
+    reading stops early (see `read_each`) the facts read so far are kept and `FactsStoppedError` is raised.
+    """
+    groups: dict[str, list[ModelEntry]] = {}
+    for entry in entries:
+        groups.setdefault(facts_key(entry), []).append(entry)
+    log(f"Reading the header of {len(groups)} new or changed model(s) for {len(entries)} tag(s).")
+    results, stopped = await read_each(
+        [group[0] for group in groups.values()], lambda e: read_ollama_facts(session, e["name"]), lambda e: e["name"], log
+    )
+    for group, result in zip(groups.values(), results, strict=True):
+        for entry in group:
+            apply_read(entry, result)
+    if without_facts := [
+        entry["name"] for group, result in zip(groups.values(), results, strict=True) if result == "none" for entry in group
+    ]:
+        log(f"{len(without_facts)} tag(s) have no facts (no GGUF model layer, or no manifest in the registry): {', '.join(without_facts)}")
+    if failed := sum(1 for result in results if result == "failed"):
+        log(f"The header of {failed} model(s) could not be read; run again to read them.")
+    if stopped:
+        msg = (
+            f"{MAX_CONSECUTIVE_HEADER_FAILURES} header reads failed in a row (network or rate limit), so the reading stopped. "
+            "The facts read so far are written."
+        )
+        raise FactsStoppedError(msg)
+
+
 async def build_min_json(use_cache: bool, concurrency: int, extra_specs: ExtraSpec) -> MinJson:
     """Scrape Ollama library and return categorized model data."""
     async with aiohttp.ClientSession() as session:
@@ -509,6 +651,12 @@ async def main() -> None:
         metavar="FILE",
         help="JSON file with additional model entries to merge into the output",
     )
+    parser.add_argument(
+        "--skip-facts",
+        action="store_true",
+        help="Do not read the GGUF header of new or changed models (the memory estimate needs it); the stored facts stay",
+    )
+    parser.add_argument("--retry-missing", action="store_true", help="Read again the models an earlier build found to have no facts")
     args = parser.parse_args()
 
     if args.clear_cache:
@@ -544,6 +692,16 @@ async def main() -> None:
         entries.sort(key=lambda e: e["name"].casefold())
 
     output_path = Path(args.output)
+    existing: dict[str, list[ModelEntry]] = json.loads(output_path.read_text(encoding="utf-8")) if output_path.exists() else {}
+    stopped: FactsStoppedError | None = None
+    to_read = keep_known_facts(data["llms"], existing.get("llms", []), retry_missing=args.retry_missing)
+    if to_read and not args.skip_facts:
+        async with aiohttp.ClientSession(headers=HEADERS) as session:
+            try:
+                await read_facts(session, to_read, lambda msg: print(msg, file=sys.stderr))
+            except FactsStoppedError as exc:
+                stopped = exc
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     async with aiofiles.open(output_path, "w", encoding="utf-8") as f:
         await f.write(json.dumps(data, indent=4))
@@ -554,6 +712,9 @@ async def main() -> None:
     print(f"  llms:       {len(data['llms'])}", file=sys.stderr)
     print(f"  txt2img:    {len(data['txt2img'])}", file=sys.stderr)
     print(f"  decision:   {len(data['decision'])}", file=sys.stderr)
+    if stopped is not None:
+        print(f"Error: {stopped}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ class NoEstimate(StrEnum):
     ENCODER = "encoder"
     LATENT_ATTENTION = "latent_attention"
     UNKNOWN_WINDOW_PATTERN = "unknown_window_pattern"
+    UNVALIDATED_CONTEXT = "unvalidated_context"
 
 
 class UnsupportedModel(Exception):  # noqa: N818

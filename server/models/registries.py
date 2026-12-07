@@ -73,6 +73,18 @@ class GgufFileFacts(_WithoutEmptyFields):
     output_tied: bool
 
 
+class OllamaFileFacts(GgufFileFacts):
+    """The facts of an Ollama model: those of its GGUF file, and what Ollama adds to it or reads from its manifest."""
+
+    # The ggml type and the number of rows of the token table: a CPU repacks a table of some types when its rows divide evenly,
+    # and holds a second copy of it, which Ollama (no mmap) counts as anonymous memory.
+    token_embd_type: int
+    token_embd_rows: int
+    # The sizes of the projector and the draft layers of the manifest: Ollama loads them next to the model.
+    projector_bytes: int | None = None
+    draft_bytes: int | None = None
+
+
 class LlamacppRegistryEntry(BaseModel):
     name: str
     url: str
