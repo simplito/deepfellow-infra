@@ -296,6 +296,16 @@ def test_post_responses_with_reasoning_omits_temperature_and_top_p(
     assert "top_p" not in raw
 
 
+def test_post_responses_with_unknown_text_verbosity_returns_400(registry: MagicMock, client: TestClient, auth_header: dict[str, str]):
+    body = {**RESPONSES_BODY, "text": {"format": {"type": "text"}, "verbosity": "max"}}
+
+    resp = client.post("/v1/responses", json=body, headers=auth_header)
+
+    assert resp.status_code == 400
+    assert resp.json()["error"]["param"] == "text.verbosity"
+    assert registry.execute_responses.call_count == 0
+
+
 def _make_function_tool(strict: bool | None = None) -> dict[str, Any]:
     tool: dict[str, Any] = {
         "type": "function",

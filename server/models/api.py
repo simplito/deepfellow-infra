@@ -1419,6 +1419,11 @@ class JsonObjectFormat(BaseModel):
 
 class TextConfig(BaseModel):
     format: TextFormat | JsonSchemaFormat | JsonObjectFormat
+    # Sent to every backend as the client set it. The local backends (llama.cpp, Ollama, SGLang, vLLM) ignore it.
+    verbosity: Annotated[
+        Literal["low", "medium", "high"] | None,
+        Field(description="How long and detailed the answer of the model is. It goes to the backend as sent."),
+    ] = None
 
 
 class CustomToolCall(BaseModel):

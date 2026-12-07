@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - Memory estimate of Ollama models before download, from model facts stored in the catalogue (no network).
+- `POST /v1/responses` sends `text.verbosity` (`low`, `medium` or `high`) to the backend; any other value gets a 400.
 
 ### Changed
 
