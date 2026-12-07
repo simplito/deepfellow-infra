@@ -1371,9 +1371,9 @@ def create_doc_chunker_model(custom_service: CustomService, subnet: str | None) 
             # Read on every call, so a rotated key lands on the next container rebuild.
             gateway_api_key = custom_service.config.infra_api_key.get_secret_value()
         image = (
-            "hub.simplito.com/deepfellow/doc-chunker-gpu:v2.5.0"
+            "hub.simplito.com/deepfellow/doc-chunker-gpu:v2.6.0"
             if _is_gpu_hardware(hardware_parts)
-            else "hub.simplito.com/deepfellow/doc-chunker-cpu:v2.5.0"
+            else "hub.simplito.com/deepfellow/doc-chunker-cpu:v2.6.0"
         )
         trust_volumes, trust_env_vars = _doc_chunker_trust(custom_service)
         return DockerOptions(
