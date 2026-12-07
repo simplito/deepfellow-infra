@@ -355,7 +355,6 @@ class ModelCapabilities:
 class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
     models: dict[str, dict[str, OllamaModel]]
     _dynamic_models: dict[str, OllamaModel]
-    default_context_length: int
     _catalog_estimates: dict[tuple[str, bool, int], float | None]
     _capabilities_cache: dict[tuple[str, str], ModelCapabilities]
     _show_failure_at: dict[tuple[str, str], float]
@@ -388,7 +387,6 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
     def _after_init(self) -> None:
         self._dynamic_models = {}
         self.load_default_models("default")
-        self.default_context_length = self.get_default_context_value()
         self._catalog_estimates = {}
         self._capabilities_cache = {}
         self._show_failure_at = {}
@@ -1006,7 +1004,7 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
             or options.is_flash_attention is False
         ):
             return None
-        return options.context_length or default_context(sum(get_vram_gb(part.vram) for part in hardware if isinstance(part, GpuInfo)))
+        return options.context_length or self._default_context_of(hardware)
 
     def _catalog_estimate(self, instance: str, model_id: str) -> float | None:
         """Return the memory estimate in GiB of a catalogue model from the facts stored with its entry, or None when there is none.
@@ -1699,13 +1697,13 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
                 )
                 try:
                     model_max_context_window = positive_context_window_or_none(model_context)
-                    service_max_context_window = self.default_context_length
+                    service_max_context_window = self.get_default_context_value(instance)
                     default_context_window = self.get_default_context_window(model_max_context_window, service_max_context_window)
                     max_context_window = model_form_context_window or model_max_context_window or service_max_context_window
 
                     context_window = model_form_context_window or service_form_context_window or default_context_window
                     if model.type == "embedding":
-                        effective_context = service_form_context_window or self.default_context_length
+                        effective_context = service_form_context_window or service_max_context_window
                         token_limit = await self._embedding_token_limits.resolve(
                             instance, info.base_url, internal_name, scope=str(effective_context), context_ceiling=effective_context
                         )
@@ -1891,13 +1889,14 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
 
             await asyncio.gather(*tasks)
 
-    def get_default_context_value(self) -> int:
-        """Ollama default context value.
+    def get_default_context_value(self, instance: str) -> int:
+        """Return the context Ollama starts models of the instance with when nobody sets one.
 
-        Based on: https://docs.ollama.com/context-length
+        Ollama takes it from the VRAM of the GPUs its container sees, so it is the GPUs of the instance that count, not those of the host.
         """
-        if self.hardware.total_vram_gb < 24:
-            return 4096  # 4 * 1024
-        if self.hardware.total_vram_gb > 256:
-            return 262144  # 256 * 1024
-        return 32768  # 32 * 1024
+        options = self.get_instance_installed_info(instance).parsed_options
+        return self._default_context_of(self.get_specified_hardware_parts(options.hardware))
+
+    @staticmethod
+    def _default_context_of(hardware: Sequence[HardwarePartInfo]) -> int:
+        return default_context(sum(get_vram_gb(part.vram) for part in hardware if isinstance(part, GpuInfo)))

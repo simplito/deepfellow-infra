@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Ollama models get the default context Ollama uses for the GPUs of their instance, not of the host.
 - Mesh proxies of custom endpoints (e.g. doc-chunker) use the model's proxy timeout instead of the standard one.
 - When Docker cannot create a service's isolated network for a reason other than gateway isolation (e.g. no free address pool), the install fails with Docker's own message instead of advising a Docker upgrade.
 - The Docker image holds `LICENSE` and `THIRD_PARTY.md`.

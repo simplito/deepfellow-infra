@@ -355,23 +355,24 @@ def test_build_env_vars_all_options_set(svc: OllamaService) -> None:
 
 
 @pytest.mark.parametrize(
-    ("vram_gb", "expected"),
+    ("hardware", "expected"),
     [
-        (4.0, 4096),
-        (16.0, 4096),
-        (23.9, 4096),
-        (24.0, 32768),
-        (128.0, 32768),
-        (256.0, 32768),
-        (256.1, 262144),
-        (512.0, 262144),
+        pytest.param("CPU", 4096, id="cpu_instance_on_a_host_with_48_gib"),
+        pytest.param("GPU | A | 16 GB | 0", 4096, id="one_card_of_16_gib"),
+        pytest.param("GPU | B | 32 GB | 1", 32768, id="one_card_of_32_gib"),
+        pytest.param("GPUs", 262144, id="both_cards_48_gib"),
+        pytest.param(None, 262144, id="unset_takes_all_cards"),
     ],
 )
-def test_get_default_context_value(deps: dict[str, Any], vram_gb: float, expected: int) -> None:
-    deps["hardware"].total_vram_gb = vram_gb
+def test_get_default_context_value_follows_the_gpus_of_the_instance(deps: dict[str, Any], hardware: str | None, expected: int) -> None:
+    deps["hardware"].gpus = [NvidiaGpuInfo(name="A", vram="16 GB", id=0), NvidiaGpuInfo(name="B", vram="32 GB", id=1)]
+    deps["hardware"].total_vram_gb = 48.0
     svc = OllamaService(**deps)
+    installed = _make_installed_info(svc)
+    installed.parsed_options = OllamaOptions(hardware=hardware)
+    svc.instances_info["default"].installed = installed
 
-    result = svc.get_default_context_value()
+    result = svc.get_default_context_value("default")
 
     assert result == expected
 
@@ -1202,6 +1203,26 @@ async def test_install_model_registers_llm_endpoint(svc: OllamaService, deps: di
         await promise.wait()
 
     assert deps["endpoint_registry"].register_chat_completion_as_proxy.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_install_model_on_a_cpu_instance_of_a_host_with_a_big_gpu_registers_the_context_ollama_starts_at(
+    svc: OllamaService, deps: dict[str, Any]
+) -> None:
+    deps["hardware"].gpus = [NvidiaGpuInfo(name="GPU", vram="48 GB", id=0)]
+    deps["hardware"].total_vram_gb = 48.0
+    installed = _make_installed_info(svc)
+    installed.parsed_options = OllamaOptions(hardware="CPU")
+    svc.instances_info["default"].installed = installed
+    svc.models["default"]["test-llm"] = OllamaModel(id="test-llm", size="1GB", type="llm", hash="abc", context=None)
+
+    with patch("server.services.ollama_service.fetch_from", new_callable=AsyncMock) as mock_fetch:
+        mock_fetch.return_value = FetchResult(status_code=200, data="")
+        promise = await svc._install_model("default", "test-llm", InstallModelIn(spec={}))  # pyright: ignore[reportPrivateUsage]
+        await promise.wait()
+
+    props = deps["endpoint_registry"].register_chat_completion_as_proxy.call_args.kwargs["props"]
+    assert (props.context_window, props.max_context_window) == (4096, 4096)
 
 
 @pytest.mark.asyncio
