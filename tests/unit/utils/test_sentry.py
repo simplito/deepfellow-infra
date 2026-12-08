@@ -33,6 +33,7 @@ from server.endpointregistry import ChatCompletionEndpoint, EndpointRegistry, Re
 from server.metrics_registry import MetricsRegistry
 from server.models.api import ModelProps
 from server.models.services import InstallServiceIn
+from server.services.base2_service import Base2Service
 from server.services.openai_service import OpenAIService
 from server.services.remote_service import DefaultRemoteServiceOptions, InstalledInfo
 from server.services_manager import ServicesManager
@@ -50,7 +51,9 @@ from server.utils.sentry import (
     SDK_LOGGER_NAME,
     SDK_ORIGIN_ATTR,
     TAGS_ATTR,
+    SecretCollectionError,
     UpstreamError,
+    _degrade,  # pyright: ignore[reportPrivateUsage]
     _forward_sdk_warnings,  # pyright: ignore[reportPrivateUsage]
     _SdkWarningForwarder,  # pyright: ignore[reportPrivateUsage]
     attach_tags,
@@ -764,6 +767,226 @@ async def test_before_send_drops_event_when_scrubbing_fails(
 
     assert active_sentry.envelopes == []
     assert mock_logger.warning.call_count == 1
+
+
+# --- degraded events ---
+
+SECRET = "sk-secret-value"
+
+
+def _full_event() -> "Event":
+    frame = {
+        "filename": "server/x.py",
+        "abs_path": "/app/server/x.py",
+        "module": "server.x",
+        "function": "call",
+        "lineno": 10,
+        "colno": 4,
+        "in_app": True,
+        "context_line": "    call()",
+        "pre_context": ["def f():"],
+        "post_context": [""],
+        "vars": {"key": SECRET},
+    }
+    exception = {
+        "type": "RuntimeError",
+        "module": "builtins",
+        "value": f"failed with {SECRET}",
+        "mechanism": {"type": "generic", "handled": True, "data": {"key": SECRET}},
+        "stacktrace": {"frames": [frame]},
+    }
+    trace_context = {"trace_id": "a" * 32, "span_id": "b" * 16, "parent_span_id": "c" * 16, "description": SECRET}
+    return cast(
+        "Event",
+        {
+            "event_id": "e1",
+            "timestamp": "2026-12-07T00:00:00Z",
+            "level": "error",
+            "platform": "python",
+            "release": "1.0.0",
+            "environment": "staging",
+            "server_name": "node-a",
+            "sdk": {"name": "sentry.python"},
+            "fingerprint": ["upstream-http"],
+            "tags": {"error_id": "error-1"},
+            "exception": {"values": [exception]},
+            "contexts": {"trace": trace_context, "runtime": {"name": SECRET}},
+            "request": {"headers": {"Authorization": SECRET}},
+            "breadcrumbs": {"values": [{"message": SECRET}]},
+            "logentry": {"message": SECRET},
+            "message": SECRET,
+            "extra": {"key": SECRET},
+        },
+    )
+
+
+def test_degrade_keeps_only_fields_that_never_hold_a_secret():
+    result = _degrade(_full_event(), ["custom", "openai"])
+
+    assert result == {
+        "event_id": "e1",
+        "timestamp": "2026-12-07T00:00:00Z",
+        "level": "error",
+        "platform": "python",
+        "release": "1.0.0",
+        "environment": "staging",
+        "server_name": "node-a",
+        "sdk": {"name": "sentry.python"},
+        "fingerprint": ["upstream-http"],
+        "tags": {"error_id": "error-1", "secret_scrub": "degraded", "secret_scrub_failed": "custom,openai"},
+        "exception": {
+            "values": [
+                {
+                    "type": "RuntimeError",
+                    "module": "builtins",
+                    "mechanism": {"type": "generic", "handled": True},
+                    "stacktrace": {
+                        "frames": [
+                            {
+                                "filename": "server/x.py",
+                                "abs_path": "/app/server/x.py",
+                                "module": "server.x",
+                                "function": "call",
+                                "lineno": 10,
+                                "colno": 4,
+                                "in_app": True,
+                                "context_line": "    call()",
+                                "pre_context": ["def f():"],
+                                "post_context": [""],
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        "contexts": {"trace": {"trace_id": "a" * 32, "span_id": "b" * 16, "parent_span_id": "c" * 16}},
+    }
+    assert SECRET not in repr(result)
+
+
+def test_degrade_of_event_without_exception_or_trace_keeps_only_tags():
+    result = _degrade(cast("Event", {"message": SECRET, "contexts": {"runtime": {"name": "CPython"}}}), ["custom"])
+
+    assert result == {"tags": {"secret_scrub": "degraded", "secret_scrub_failed": "custom"}}
+
+
+def test_degrade_ignores_malformed_exception_parts():
+    event = cast("Event", {"exception": {"values": ["not-a-mapping", {"type": "KeyError", "stacktrace": {"frames": "not-a-list"}}]}})
+
+    result = _degrade(event, ["custom"])
+
+    assert result.get("exception") == {"values": [{}, {"type": "KeyError", "stacktrace": {"frames": []}}]}
+
+
+def _failing_source(failed: tuple[str, ...]) -> mock.MagicMock:
+    return mock.MagicMock(side_effect=SecretCollectionError(failed))
+
+
+@mock.patch("server.utils.sentry.logger")
+def test_secret_values_names_every_failed_source(mock_logger: mock.MagicMock):
+    sentry.register_secret_source(lambda: ["sk-working"])
+    sentry.register_secret_source(_failing_source(("openai",)))
+    sentry.register_secret_source(mock.MagicMock(side_effect=RuntimeError("boom")))
+
+    with pytest.raises(SecretCollectionError) as exc_info:
+        sentry._secret_values()  # pyright: ignore[reportPrivateUsage]
+
+    assert exc_info.value.failed == ("openai", "unknown")
+    assert mock_logger.warning.call_count == 1
+
+
+def test_secret_values_names_unknown_for_collection_error_without_ids():
+    sentry.register_secret_source(_failing_source(()))
+
+    with pytest.raises(SecretCollectionError) as exc_info:
+        sentry._secret_values()  # pyright: ignore[reportPrivateUsage]
+
+    assert exc_info.value.failed == ("unknown",)
+
+
+@pytest.mark.asyncio
+async def test_before_send_sends_degraded_event_when_secret_source_fails(active_sentry: RecordingTransport):
+    sentry.register_secret_source(_failing_source(("custom",)))
+
+    _raise_and_capture(f"request failed with {SECRET}")
+
+    [event] = active_sentry.events()
+    assert event["tags"]["secret_scrub"] == "degraded"
+    assert event["tags"]["secret_scrub_failed"] == "custom"
+    assert event["tags"]["error_id"] == "error-1"
+    assert event["tags"]["infra_name"] == "node-a"
+    assert event["server_name"] == "node-a"
+    assert event["exception"]["values"][0]["type"] == "RuntimeError"
+    assert "value" not in event["exception"]["values"][0]
+    assert event["exception"]["values"][0]["stacktrace"]["frames"]
+    assert SECRET not in active_sentry.serialized()
+
+
+@pytest.mark.asyncio
+async def test_before_send_keeps_sending_degraded_events_while_source_keeps_failing(active_sentry: RecordingTransport):
+    sentry.register_secret_source(_failing_source(("custom",)))
+
+    _raise_and_capture("first failure")
+    _raise_and_capture("second failure")
+
+    assert [event["tags"]["secret_scrub"] for event in active_sentry.events()] == ["degraded", "degraded"]
+
+
+@pytest.mark.asyncio
+async def test_before_send_scrubs_without_degraded_tag_when_all_secrets_collected(active_sentry: RecordingTransport):
+    sentry.register_secret_source(lambda: [SECRET])
+
+    _raise_and_capture(f"request failed with {SECRET}")
+
+    [event] = active_sentry.events()
+    assert event["exception"]["values"][0]["value"] == "request failed with [Filtered]"
+    assert "secret_scrub" not in event["tags"]
+
+
+@pytest.mark.asyncio
+@mock.patch("server.utils.sentry.logger")
+@mock.patch("server.utils.sentry._degrade")
+async def test_before_send_drops_event_when_degrading_fails(
+    mock_degrade: mock.MagicMock, mock_logger: mock.MagicMock, active_sentry: RecordingTransport
+):
+    mock_degrade.side_effect = RuntimeError("degrade failed")
+    sentry.register_secret_source(_failing_source(("custom",)))
+
+    _raise_and_capture("boom")
+
+    assert active_sentry.envelopes == []
+    assert mock_logger.warning.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_before_send_degrades_event_when_a_service_fails_next_to_installed_provider(active_sentry: RecordingTransport):
+    manager = ServicesManager()
+    openai = OpenAIService(
+        config=mock.MagicMock(),
+        endpoint_registry=mock.MagicMock(),
+        service_provider=mock.MagicMock(),
+        model_downloader=mock.MagicMock(),
+        docker_service=mock.MagicMock(),
+        hardware=mock.MagicMock(gpus=[]),
+        services_manager=manager,
+    )
+    openai.instances_info["default"].installed = InstalledInfo(
+        models={},
+        options=InstallServiceIn(spec={"api_url": "https://api.openai.com", "api_key": "sk-proj-abc123"}),
+        parsed_options=DefaultRemoteServiceOptions(api_url="https://api.openai.com", api_key="sk-proj-abc123"),
+    )
+    broken = mock.MagicMock(spec=Base2Service)
+    broken.get_type.return_value = "custom"
+    broken.get_secret_values.side_effect = KeyError("spec")
+    manager.register_service(openai)
+    manager.register_service(broken)
+    sentry.register_secret_source(manager.secret_values)
+
+    _raise_and_capture("GET https://api.openai.com/v1/models?key=sk-proj-abc123 failed")
+
+    [event] = active_sentry.events()
+    assert event["tags"]["secret_scrub_failed"] == "custom"
+    assert "sk-proj-abc123" not in active_sentry.serialized()
 
 
 # --- SDK warning forwarding ---

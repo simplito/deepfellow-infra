@@ -36,6 +36,7 @@ from server.services.base2_service import Base2Service
 from server.services.base_service import BaseService
 from server.utils.core import PromiseWithProgress, StreamChunk
 from server.utils.logger import logger
+from server.utils.sentry import SecretCollectionError
 
 
 class ServicesManager:
@@ -77,8 +78,24 @@ class ServicesManager:
         self.services[service_id] = service
 
     def secret_values(self) -> list[str]:
-        """Return every service's secret option values."""
-        return [value for service in self.services.values() if isinstance(service, Base2Service) for value in service.get_secret_values()]
+        """Return every service's secret option values.
+
+        Raises:
+            SecretCollectionError: If the values of some services could not be collected; names all of them.
+        """
+        values: list[str] = []
+        failed: list[str] = []
+        for service_id, service in self.services.items():
+            if not isinstance(service, Base2Service):
+                continue
+            try:
+                values += service.get_secret_values()
+            except Exception:
+                logger.warning("Collecting secret values of service %s failed", service_id, exc_info=True)
+                failed.append(service_id)
+        if failed:
+            raise SecretCollectionError(failed)
+        return values
 
     async def drain_warning_tasks(self) -> None:
         """Await every service's pending fire-and-forget warning writes so shutdown doesn't drop them."""
