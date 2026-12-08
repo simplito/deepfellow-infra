@@ -6582,6 +6582,23 @@ async def test_post_json_responses_skips_capture_when_streaming() -> None:
 
 
 @pytest.mark.asyncio
+@patch("server.endpointregistry.make_http_request", new_callable=AsyncMock)
+async def test_post_json_responses_forwards_json_schema_format_under_schema_key(mock_make_http_request: AsyncMock):
+    mock_http_response = MagicMock()
+    mock_http_response.as_streaming_response.return_value = MagicMock(spec=StreamingResponse)
+    mock_make_http_request.return_value = mock_http_response
+    text = {"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}, "strict": True}}
+    data = ResponsesRequest.model_validate({"model": "gemma4:e4b", "stream": True, "text": text})
+    opts = ProxyOptions(url="http://example.com/v1/responses")
+
+    await post_json_responses(data, opts, ResponseItemStore())
+
+    sent = json.loads(mock_make_http_request.call_args.kwargs["data"]._value)  # pyright: ignore[reportPrivateUsage]
+    assert sent["text"]["format"]["schema"] == {"type": "object"}
+    assert "json_schema" not in sent["text"]["format"]
+
+
+@pytest.mark.asyncio
 async def test_post_json_responses_logs_and_passes_through_on_invalid_json(caplog: pytest.LogCaptureFixture) -> None:
     async def content_gen():  # type: ignore[return]
         yield b"not json"

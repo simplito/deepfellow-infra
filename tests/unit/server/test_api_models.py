@@ -549,6 +549,16 @@ def test_responses_request_reasoning_omits_unset_fields() -> None:
     assert raw["reasoning"] == {"effort": "high"}
 
 
+def test_responses_request_json_schema_format_dumps_schema_key():
+    text = {"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}, "strict": True}}
+    req = ResponsesRequest.model_validate({"model": "gpt-5.4-mini", "text": text})
+
+    raw = req.model_dump(exclude_none=True)
+
+    expected = {"type": "json_schema", "name": "answer", "description": "", "schema": {"type": "object"}, "strict": True}
+    assert raw["text"]["format"] == expected
+
+
 def test_reasoning_input_item_omits_id_status_encrypted_content() -> None:
     item = Reasoning(summary=[ReasoningSummary(text="thinking...")])
 
