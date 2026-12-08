@@ -167,14 +167,6 @@ SCENARIOS: list[Scenario] = [
         modality="image",
         marks=frozenset({"gpu"}),
     ),
-    Scenario(
-        id="stable-diffusion-sdxl-image-gpu",
-        service_id="stable-diffusion-next",
-        service_spec=GPU,
-        model_id="SDXL Lighting 8 step",
-        modality="image",
-        marks=frozenset({"gpu"}),
-    ),
     # --- cloud: OpenAI only, skipped without DF_E2E_OPENAI_API_KEY ---
     Scenario(
         id="openai-chat",
@@ -212,7 +204,7 @@ UPGRADE_SETS: dict[str, list[str]] = {
         "speaches-transcription-cpu",
         "ollama-decision-cpu",
         "doc-chunker-cpu",
-        "stable-diffusion-sdxl-image-gpu",
+        "stable-diffusion-image-gpu",
         "vllm-chat-gpu",
         "sglang-chat-gpu",
     ],

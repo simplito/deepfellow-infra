@@ -237,13 +237,12 @@ All e2e jobs, CPU and GPU, run on one dedicated self-hosted runner. It must have
   the host's Docker daemon directly, so pulled service images persist between jobs; docker-in-docker would start every
   job with an empty cache;
 - **Docker**, with the runner user in the `docker` group, and the `docker` CLI;
-- at least **24 GB RAM**, with nothing else using much of it: Stable Diffusion reads its 7 GB model through host
-  memory, and the full upgrade set runs every service at once. Its containers use about 22 GB (Stable Diffusion
-  about 7.5 GB, doc-chunker, vLLM and SGLang about 4 GB each), so a 24 GB host is at its limit and its swap fills up;
-  with only 6 GB of RAM free, Stable Diffusion was killed while loading;
+- at least **24 GB RAM**, with nothing else using much of it: the full upgrade set runs every service at once. Its
+  containers peaked at about 19 GB (doc-chunker, SGLang, vLLM and Stable Diffusion 1.5 about 4-5 GB each), leaving
+  about 4 GB free on a 24 GB host;
 - an **NVIDIA GPU with at least 16 GB VRAM** (tested on an RTX 5070 Ti 16 GB). vLLM and SGLang models get a fixed
   share of the card (`gpu_memory_utilization` in `scenarios.py`), so on a smaller card the same share may not fit the
-  model; the full upgrade set peaked at about 8.3 GB;
+  model; the full upgrade set peaked at about 10 GB;
 - drivers and **`nvidia-container-toolkit`** for that GPU, so that
   `docker run --rm --gpus all gcr.io/distroless/base nvidia-smi` works. Infra detects GPUs this way;
 - **`uv`** on `PATH`, to run pytest from the checkout;
