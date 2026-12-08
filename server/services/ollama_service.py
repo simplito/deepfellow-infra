@@ -89,7 +89,7 @@ from server.utils.ollama import (
     supports_decision_models,
     supports_gguf_quantization,
 )
-from server.utils.ollama_catalog import OllamaCatalogClient
+from server.utils.ollama_catalog import OllamaCatalogClient, OllamaCatalogError
 from server.utils.ollama_embedding_limit import OllamaEmbeddingTokenLimits
 from server.utils.ollama_registry import (
     OLLAMA_REGISTRY_HOST,
@@ -414,9 +414,14 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
         Fast enough to complete within the request, so it's wrapped in an already-resolved
         promise rather than a background task — this only exists to match the shared
         `BaseService.refresh_catalog` contract used generically across service types.
+
+        Raises HTTPException 502 when the library cannot be read, and leaves the catalog unchanged.
         """
         client = OllamaCatalogClient()
-        entries = await client.fetch_trending()
+        try:
+            entries = await client.fetch_trending()
+        except OllamaCatalogError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
         added = 0
         for entry in entries:

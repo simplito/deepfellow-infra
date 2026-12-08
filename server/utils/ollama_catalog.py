@@ -17,6 +17,10 @@ def bytes_to_human(size_bytes: int) -> str:
     return f"{gb:.1f} GB"
 
 
+class OllamaCatalogError(Exception):
+    """The Ollama library API could not be read."""
+
+
 class OllamaCatalogClient:
     """Fetches trending models from the Ollama library API."""
 
@@ -25,18 +29,21 @@ class OllamaCatalogClient:
 
         Returns a list of dicts with keys: id, size, hash.
         Models with size=0 (cloud-hosted) are skipped.
-        Returns empty list on any error.
+        Raises OllamaCatalogError when the library cannot be reached, does not answer 200, or answers with a body that is not JSON.
         """
         try:
             timeout = aiohttp.ClientTimeout(total=_CATALOG_TIMEOUT)
             async with aiohttp.ClientSession() as session, session.get(_CATALOG_URL, timeout=timeout) as resp:
-                if resp.status != 200:
-                    logger.warning("Ollama catalog fetch failed: HTTP %s", resp.status)
-                    return []
-                data = await resp.json()
-        except Exception:
+                status = resp.status
+                data = await resp.json() if status == 200 else {}
+        except Exception as exc:
             logger.exception("Ollama catalog fetch error")
-            return []
+            msg = f"Cannot read the Ollama library at {_CATALOG_URL}: {str(exc) or type(exc).__name__}"
+            raise OllamaCatalogError(msg) from exc
+        if status != 200:
+            logger.warning("Ollama catalog fetch failed: HTTP %s", status)
+            msg = f"The Ollama library at {_CATALOG_URL} answered HTTP {status}"
+            raise OllamaCatalogError(msg)
 
         models: list[dict[str, str | int]] = []
         for entry in data.get("models", []):
