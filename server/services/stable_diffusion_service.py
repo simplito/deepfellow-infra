@@ -168,10 +168,10 @@ def _read_models() -> dict[str, StableDiffusionModel]:
 _const = StableDiffusionConst(
     images={
         "gpu": DockerImage(
-            name="vladmandic/sdnext-cuda:latest@sha256:10f9ab600c245b9ce83be5a55abb64b46e115ef8508f5ffc69eed8fa0fc28ce8", size="9.4 GB"
+            name="vladmandic/sdnext-cuda:latest@sha256:a1f3ba1a0e062052073f56da80687671094f2c20a1289f11a3c276a1d4e5a40f", size="6.7 GB"
         ),
         "cpu": DockerImage(
-            name="vladmandic/sdnext-cuda:latest@sha256:10f9ab600c245b9ce83be5a55abb64b46e115ef8508f5ffc69eed8fa0fc28ce8", size="9.4 GB"
+            name="vladmandic/sdnext-cuda:latest@sha256:a1f3ba1a0e062052073f56da80687671094f2c20a1289f11a3c276a1d4e5a40f", size="6.7 GB"
         ),
     },
     models=_read_models(),
