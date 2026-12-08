@@ -1403,6 +1403,9 @@ class TextFormat(BaseModel):
 
 
 class JsonSchemaFormat(BaseModel):
+    # The request goes to the backend as a dump, and the backend, like the OpenAI API, reads the schema from the key `schema`
+    model_config = ConfigDict(serialize_by_alias=True)
+
     type: Literal["json_schema"] = "json_schema"
     name: str
     description: str = ""
