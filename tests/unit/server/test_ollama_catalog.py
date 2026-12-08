@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from server.utils.ollama_catalog import OllamaCatalogClient, bytes_to_human
+from server.utils.ollama_catalog import OllamaCatalogClient, OllamaCatalogError, bytes_to_human
 
 
 def _make_response(status: int, json_data: object) -> MagicMock:
@@ -99,25 +99,34 @@ async def test_fetch_trending_skips_empty_name() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_trending_non_200_returns_empty() -> None:
+async def test_fetch_trending_non_200_raises() -> None:
     resp = _make_response(503, {})
     with patch("aiohttp.ClientSession", return_value=_make_session(resp)):
         client = OllamaCatalogClient()
-        models = await client.fetch_trending()
-
-    assert models == []
+        with pytest.raises(OllamaCatalogError, match="answered HTTP 503"):
+            await client.fetch_trending()
 
 
 @pytest.mark.asyncio
-async def test_fetch_trending_exception_returns_empty() -> None:
+async def test_fetch_trending_exception_raises() -> None:
     session = MagicMock()
     session.__aenter__ = AsyncMock(side_effect=OSError("connection refused"))
     session.__aexit__ = AsyncMock(return_value=False)
     with patch("aiohttp.ClientSession", return_value=session):
         client = OllamaCatalogClient()
-        models = await client.fetch_trending()
+        with pytest.raises(OllamaCatalogError, match="connection refused"):
+            await client.fetch_trending()
 
-    assert models == []
+
+@pytest.mark.asyncio
+async def test_fetch_trending_exception_without_message_names_its_type() -> None:
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(side_effect=TimeoutError())
+    session.__aexit__ = AsyncMock(return_value=False)
+    with patch("aiohttp.ClientSession", return_value=session):
+        client = OllamaCatalogClient()
+        with pytest.raises(OllamaCatalogError, match="TimeoutError"):
+            await client.fetch_trending()
 
 
 @pytest.mark.asyncio
