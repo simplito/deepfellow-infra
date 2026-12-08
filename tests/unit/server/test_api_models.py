@@ -542,6 +542,28 @@ def test_responses_request_explicit_values_are_forwarded() -> None:
     assert raw["user"] == "user-123"
 
 
+@pytest.mark.parametrize("verbosity", ["low", "medium", "high"])
+def test_responses_request_text_verbosity_is_forwarded(verbosity: str):
+    req = ResponsesRequest.model_validate({"model": "gpt-5.4-mini", "text": {"format": {"type": "text"}, "verbosity": verbosity}})
+
+    raw = req.model_dump(exclude_none=True)
+
+    assert raw["text"] == {"format": {"type": "text"}, "verbosity": verbosity}
+
+
+def test_responses_request_text_without_verbosity_dumps_the_format_only():
+    req = ResponsesRequest.model_validate({"model": "gpt-5.4-mini", "text": {"format": {"type": "text"}}})
+
+    raw = req.model_dump(exclude_none=True)
+
+    assert raw["text"] == {"format": {"type": "text"}}
+
+
+def test_responses_request_text_rejects_unknown_verbosity():
+    with pytest.raises(ValidationError, match="Input should be 'low', 'medium' or 'high'"):
+        ResponsesRequest.model_validate({"model": "gpt-5.4-mini", "text": {"format": {"type": "text"}, "verbosity": "loud"}})
+
+
 def test_responses_request_reasoning_omits_unset_fields() -> None:
     req = ResponsesRequest(model="gpt-5.4-mini", reasoning=ReasoningConfig(effort="high"))  # pyright: ignore[reportArgumentType]
 

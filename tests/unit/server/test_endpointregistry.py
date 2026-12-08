@@ -6816,6 +6816,45 @@ async def test_post_json_responses_rewrites_model_when_requested() -> None:
     assert json.loads(called_data._value)["model"] == "gemma4:internal"
 
 
+@patch("server.endpointregistry.make_http_request", new_callable=AsyncMock)
+async def _post_responses_and_get_sent_body(data: ResponsesRequest, mock_make_http_request: AsyncMock) -> dict[str, Any]:
+    mock_http_response = MagicMock()
+    mock_http_response.response.content_type = "application/json"
+    mock_http_response.response.status = 200
+    mock_http_response.response.headers = {}
+
+    async def content_gen() -> AsyncGenerator[bytes]:
+        yield json.dumps({"output": []}).encode()
+
+    mock_http_response.content = content_gen()
+    mock_make_http_request.return_value = mock_http_response
+    opts = ProxyOptions(url="http://example.com/v1/responses", rewrite_model_to="gemma4:internal")
+
+    await post_json_responses(data, opts, ResponseItemStore())
+
+    return json.loads(mock_make_http_request.call_args.kwargs["data"]._value)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_post_json_responses_forwards_text_verbosity_to_the_backend():
+    data = ResponsesRequest.model_validate(
+        {"model": "gemma4:e4b", "stream": False, "text": {"format": {"type": "text"}, "verbosity": "low"}}
+    )
+
+    sent = await _post_responses_and_get_sent_body(data)
+
+    assert sent["text"] == {"format": {"type": "text"}, "verbosity": "low"}
+
+
+@pytest.mark.asyncio
+async def test_post_json_responses_omits_verbosity_when_not_set():
+    data = ResponsesRequest.model_validate({"model": "gemma4:e4b", "stream": False, "text": {"format": {"type": "text"}}})
+
+    sent = await _post_responses_and_get_sent_body(data)
+
+    assert sent["text"] == {"format": {"type": "text"}}
+
+
 @pytest.mark.asyncio
 async def test_post_json_responses_captures_only_dict_items_from_output_list() -> None:
     response_body = json.dumps(
