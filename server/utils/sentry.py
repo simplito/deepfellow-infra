@@ -67,6 +67,14 @@ class UpstreamError(Exception):
     """Stands in for a model failure that raised nothing (upstream 5xx, dead container); never raised."""
 
 
+class SecretCollectionError(Exception):
+    """Raised when the secret values of some services could not be collected; `failed` holds their ids."""
+
+    def __init__(self, failed: Iterable[str]) -> None:
+        self.failed = tuple(failed)
+        super().__init__(f"Could not collect secret values of: {', '.join(self.failed)}")
+
+
 def attach_tags(exc: BaseException, tags: Mapping[str, str]) -> None:
     """Attach Sentry tags to `exc` for a later report."""
     setattr(exc, _ATTACHED_TAGS_ATTR, {**attached_tags(exc), **tags})
@@ -298,6 +306,57 @@ def _scrub(value: object, secrets: list[str]) -> object:
     return value
 
 
+_DEGRADED_EVENT_KEYS = ("event_id", "timestamp", "level", "platform", "release", "environment", "server_name", "sdk", "fingerprint")
+_DEGRADED_EXCEPTION_KEYS = ("type", "module")
+_DEGRADED_MECHANISM_KEYS = ("type", "handled")
+_DEGRADED_FRAME_KEYS = (
+    *("filename", "abs_path", "module", "function", "lineno", "colno", "in_app"),
+    *("context_line", "pre_context", "post_context"),
+)
+_DEGRADED_TRACE_KEYS = ("trace_id", "span_id", "parent_span_id")
+
+
+def _mapping(value: object) -> Mapping[str, object]:
+    """Return `value` if it is a mapping, else an empty one."""
+    return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else {}
+
+
+def _items(value: object) -> list[object]:
+    """Return the items of `value` if it is a list, else none."""
+    return cast("list[object]", value) if isinstance(value, list) else []
+
+
+def _pick(value: object, keys: Iterable[str]) -> dict[str, object]:
+    """Return the `keys` present in `value`, if it is a mapping."""
+    mapping = _mapping(value)
+    return {key: mapping[key] for key in keys if key in mapping}
+
+
+def _degrade_exception(value: object) -> dict[str, object]:
+    """Return the type, mechanism kind and stack frames (with source lines) of one exception, without its message or variables."""
+    exception = _mapping(value)
+    degraded = _pick(exception, _DEGRADED_EXCEPTION_KEYS)
+    if "mechanism" in exception:
+        degraded["mechanism"] = _pick(exception["mechanism"], _DEGRADED_MECHANISM_KEYS)
+    if "stacktrace" in exception:
+        frames = _items(_mapping(exception["stacktrace"]).get("frames"))
+        degraded["stacktrace"] = {"frames": [_pick(frame, _DEGRADED_FRAME_KEYS) for frame in frames]}
+    return degraded
+
+
+def _degrade(event: Event, failed: Sequence[str]) -> Event:
+    """Return a new event with only the allow-listed fields and the tags of `event`, tagged with the `failed` secret sources."""
+    degraded = _pick(event, _DEGRADED_EVENT_KEYS)
+    degraded["tags"] = {**_mapping(event.get("tags")), "secret_scrub": "degraded", "secret_scrub_failed": ",".join(failed)}
+    exceptions = _items(_mapping(event.get("exception")).get("values"))
+    if exceptions:
+        degraded["exception"] = {"values": [_degrade_exception(exception) for exception in exceptions]}
+    trace_context = _pick(_mapping(event.get("contexts")).get("trace"), _DEGRADED_TRACE_KEYS)
+    if trace_context:
+        degraded["contexts"] = {"trace": trace_context}
+    return cast("Event", degraded)
+
+
 class SentryManager:
     """Owns the process-wide Sentry client: applies the Sentry settings and filters every event it sends.
 
@@ -400,8 +459,14 @@ class SentryManager:
             await asyncio.to_thread(previous_client.close)
 
     def _secret_values(self) -> list[str]:
-        """Return the current non-empty secret values, longest first so a secret containing another is replaced whole."""
+        """Return the current non-empty secret values, longest first so a secret containing another is replaced whole.
+
+        Raises:
+            SecretCollectionError: If some secret source failed; names every service whose values are missing,
+                or `unknown` for a source that failed with another error.
+        """
         values: set[str] = set()
+        failed: list[str] = []
         if self.config is not None:
             for field_name in AppSettings.model_fields:
                 value = getattr(self.config, field_name)
@@ -409,15 +474,24 @@ class SentryManager:
                     values.add(value.get_secret_value())
             values.add(self.config.docker_hub_token)
         for source in self._secret_sources:
-            values.update(source())
+            try:
+                values.update(source())
+            except SecretCollectionError as exc:
+                failed += exc.failed or ("unknown",)
+            except Exception:
+                logger.warning("Collecting secret values for Sentry failed", exc_info=True)
+                failed.append("unknown")
+        if failed:
+            raise SecretCollectionError(failed)
         values.discard("")
         return sorted(values, key=len, reverse=True)
 
     def before_send(self, event: Event, _hint: Hint) -> Event | None:
         """Set the instance identity on `event` and scrub every config secret from it.
 
-        Runs for every event, whatever reported it. If scrubbing fails the event is dropped, never
-        sent unscrubbed.
+        Runs for every event, whatever reported it. If some secrets cannot be collected the event is sent
+        degraded to its allow-listed fields and its tags. If scrubbing or degrading fails the event is
+        dropped, never sent unscrubbed.
         """
         try:
             name = self.config.name if self.config is not None else ""
@@ -426,7 +500,10 @@ class SentryManager:
                 event["tags"] = {**event.get("tags", {}), "infra_name": name}
             else:
                 event.pop("server_name", None)
-            secrets = self._secret_values()
+            try:
+                secrets = self._secret_values()
+            except SecretCollectionError as exc:
+                return _degrade(event, exc.failed)
             return cast("Event", _scrub(event, secrets)) if secrets else event
         except Exception:
             logger.warning("Dropped a Sentry event because scrubbing secrets from it failed", exc_info=True)

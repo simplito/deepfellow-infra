@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Simplito sp. z o.o.
 
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from fastapi import HTTPException
@@ -29,6 +29,7 @@ from server.services.mcp_service import McpService
 from server.services.ollama_service import OllamaService
 from server.services_manager import ServicesManager
 from server.utils.core import PromiseWithProgress
+from server.utils.sentry import SecretCollectionError
 from tests.unit.server.fakes import FakeService
 
 if TYPE_CHECKING:
@@ -764,3 +765,38 @@ def test_secret_values_collects_from_every_base2_service() -> None:
     result = manager.secret_values()
 
     assert result == ["sk-openai", "sk-ant", "sk-ant-2"]
+
+
+def _secret_service(service_type: str, values: list[str] | None = None, error: Exception | None = None) -> MagicMock:
+    service = MagicMock(spec=Base2Service)
+    service.get_type.return_value = service_type
+    service.get_secret_values.return_value = values or []
+    service.get_secret_values.side_effect = error
+    return service
+
+
+@patch("server.services_manager.logger")
+def test_secret_values_names_only_the_failing_service(mock_logger: MagicMock) -> None:
+    manager = ServicesManager()
+    manager.register_service(_secret_service("openai", ["sk-openai"]))
+    manager.register_service(_secret_service("custom", error=KeyError("spec")))
+    manager.register_service(_secret_service("claude", ["sk-ant"]))
+
+    with pytest.raises(SecretCollectionError) as exc_info:
+        manager.secret_values()
+
+    assert exc_info.value.failed == ("custom",)
+    assert mock_logger.warning.call_args_list == [call("Collecting secret values of service %s failed", "custom", exc_info=True)]
+
+
+@patch("server.services_manager.logger")
+def test_secret_values_names_every_failing_service(mock_logger: MagicMock) -> None:
+    manager = ServicesManager()
+    manager.register_service(_secret_service("openai", error=RuntimeError("boom")))
+    manager.register_service(_secret_service("custom", error=KeyError("spec")))
+
+    with pytest.raises(SecretCollectionError) as exc_info:
+        manager.secret_values()
+
+    assert exc_info.value.failed == ("openai", "custom")
+    assert mock_logger.warning.call_count == 2
