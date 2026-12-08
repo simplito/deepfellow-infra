@@ -438,10 +438,19 @@ class OllamaService(Base2Service[InstalledInfo, DownloadedInfo]):
             added += 1
 
         for instance in list(self.models):
-            self.load_default_models(instance)
+            self._reload_instance_models(instance)
 
         total = len(_const.models) + len(self._dynamic_models)
         return PromiseWithProgress(value=CatalogRefreshOut(added=added, total=total))
+
+    def _reload_instance_models(self, instance: str) -> None:
+        """Reload `instance`'s models from the refreshed catalog, preserving its custom models.
+
+        A custom model keeps its entry even when the library lists a model with the same id.
+        """
+        custom_models = {model_id: model for model_id, model in self.models[instance].items() if model.custom is not None}
+        self.load_default_models(instance)
+        self.models[instance].update(custom_models)
 
     def get_type(self) -> str:
         """Return the type."""
