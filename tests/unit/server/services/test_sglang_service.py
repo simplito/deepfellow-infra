@@ -670,6 +670,7 @@ def test_describe_install_failure_passes_through_other_errors(svc: SglangService
         ("deepseek-ai/DeepSeek-R1-Distill-Qwen-32B", "deepseek-r1"),
         ("deepseek-ai/DeepSeek-V3", "deepseek-v3"),
         ("Qwen/Qwen3-30B-A3B", "qwen3"),
+        ("zai-org/GLM-4.5-Air", "glm45"),
         ("cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", None),
         ("google/gemma-3-270m-it", None),
         ("Qwen/Qwen3-Reranker-4B", None),
@@ -685,6 +686,9 @@ def test_detect_reasoning_parser(hf_id: str, expected: str | None) -> None:
     [
         ("cyankiwi/Qwen3-Coder-30B-A3B-Instruct-AWQ-4bit", "qwen3_coder"),
         ("Qwen/Qwen3-30B-A3B", "qwen"),
+        ("Qwen/Qwen2.5-7B-Instruct", "qwen"),
+        ("zai-org/GLM-4.5-Air", "glm"),
+        ("THUDM/glm4.5-chat", "glm"),
         ("deepseek-ai/DeepSeek-V3", "deepseekv3"),
         ("meta-llama/Meta-Llama-3-8B-Instruct", "llama3"),
         ("mistralai/Mistral-7B-Instruct-v0.3", "mistral"),

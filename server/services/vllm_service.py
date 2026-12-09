@@ -357,9 +357,10 @@ def _read_models() -> dict[str, VllmModel]:
 
 _const = VllmConst(
     images={
-        # Plain CUDA 13 build: the -cu129 builds of v0.30-v0.32 don't start.
-        "gpu": DockerImage(name="vllm/vllm-openai:v0.34.0", size="9.2 GB"),
-        "cpu": DockerImage(name="vllm/vllm-openai-cpu:v0.34.0", size="1.6 GB"),
+        # Plain CUDA 13 build: the -cu129 builds of v0.30-v0.32 don't start. v0.35.0 (CUDA 13.2.1) segfaults in CUDA init
+        # (libnvidia-ptxjitcompiler) on an RTX 5070 Ti under WSL with driver 610.88, where v0.34.0 works: recheck before bumping.
+        "gpu": DockerImage(name="vllm/vllm-openai:v0.34.0", size="10.0 GB"),
+        "cpu": DockerImage(name="vllm/vllm-openai-cpu:v0.34.0", size="1.8 GB"),
     },
     models=_read_models(),
 )
