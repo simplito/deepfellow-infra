@@ -235,7 +235,7 @@ class OllamaAiConst(BaseModel):
 
 
 _const = OllamaAiConst(
-    image=DockerImage(name="ollama/ollama:0.40.16", size="3.4 GB"),
+    image=DockerImage(name="ollama/ollama:0.40.21", size="3.5 GB"),
     models=_read_models(),
 )
 

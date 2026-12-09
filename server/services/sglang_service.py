@@ -114,15 +114,13 @@ _REASONING_PARSER_HINTS: tuple[tuple[str, str], ...] = (
 # (e.g. "qwen3-coder" before the generic "qwen" family match).
 _TOOL_CALL_PARSER_HINTS: tuple[tuple[str, str], ...] = (
     ("qwen3-coder", "qwen3_coder"),
-    ("qwen2.5", "qwen25"),
-    ("qwen25", "qwen25"),
     ("qwen", "qwen"),
     ("deepseek-v3", "deepseekv3"),
     ("llama-3", "llama3"),
     ("llama3", "llama3"),
     ("mistral", "mistral"),
-    ("glm-4.5", "glm45"),
-    ("glm4.5", "glm45"),
+    ("glm-4.5", "glm"),
+    ("glm4.5", "glm"),
     ("kimi", "kimi_k2"),
 )
 
@@ -228,7 +226,7 @@ def _read_models() -> dict[str, SglangModel]:
 
 
 _const = SglangConst(
-    image=DockerImage(name="lmsysorg/sglang:v0.5.23-cu130", size="15.2 GB"),
+    image=DockerImage(name="lmsysorg/sglang:v1.0.0-cu130", size="16.2 GB"),
     models=_read_models(),
 )
 

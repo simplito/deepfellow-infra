@@ -152,15 +152,15 @@ def _read_models() -> dict[str, LlamacppModel]:
 
 
 _const = LlamacppConst(
-    # b12464: latest published image build as of 2026-11-18. Known-risk: CVE-2026-2069 (GBNF
-    # grammar stack overflow, fix PR ggml-org/llama.cpp#18993 unmerged) and an unpatched GGUF
-    # `general.alignment` integer overflow (fix PR #24997 unmerged) were open upstream when last
-    # checked (2026-11-18) and were already present in the previous b12316 pin — this bump does
-    # not introduce or resolve them. See DFINFRA-168.
+    # b13043: latest published image build as of 2026-12-09. Checked upstream on 2026-12-09:
+    # - CVE-2026-2069 (GBNF grammar stack overflow): fix PR ggml-org/llama.cpp#18993 is unmerged, but
+    #   issue #18988 was closed as its POC no longer reproduces from b3fa69955e, which this build includes.
+    # - Known-risk: GGUF `general.alignment` integer overflow, fix PR #24997 unmerged; b13043 still has no
+    #   upper bound on the alignment. See DFINFRA-168.
     images={
-        "gpu": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-cuda12-b12464", size="2.6 GB"),
-        "vulkan": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-vulkan-b12464", size="0.3 GB"),
-        "cpu": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-b12464", size="0.3 GB"),
+        "gpu": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-cuda12-b13043", size="2.6 GB"),
+        "vulkan": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-vulkan-b13043", size="0.3 GB"),
+        "cpu": DockerImage(name="ghcr.io/ggml-org/llama.cpp:server-b13043", size="0.3 GB"),
     },
     model_type="llm",
     models=_read_models(),
