@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - doc-chunker reaches Infra over https and trusts its CA, so image description and audio and video transcription work on an Infra with TLS.
 - A `json_schema` text format of `POST /v1/responses` reaches the backend: Infra sends the schema under the key `schema`, as the OpenAI API defines it, and no longer under `json_schema`.
 - A failed catalog refresh of `ollama` returns `502` instead of reporting that no new models were found.
+- The `duckduckgo` MCP server from the catalog starts instead of exiting at once with code 2.
 
 ## [0.42.0] - 2026-12-02
 

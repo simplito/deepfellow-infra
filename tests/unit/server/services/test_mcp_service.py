@@ -246,6 +246,14 @@ def test_loaded_firecrawl_model_disables_feedback_tools(svc: McpService):
     assert model.options.env_vars["FIRECRAWL_NO_ENDPOINT_FEEDBACK"] == "1"
 
 
+def test_loaded_duckduckgo_model_sets_entrypoint_and_passes_only_arguments_as_command(svc: McpService):
+    model = svc.models["default"]["duckduckgo"]
+
+    assert model.options is not None
+    assert model.options.entrypoint == "python -m duckduckgo_mcp_server.server"
+    assert model.options.command == "--transport streamable-http --host 0.0.0.0 --port 8000"
+
+
 def test_attach_docker_tags_field_skips_proxy_models(svc: McpService) -> None:
     proxy_model = SrvMcpModel(
         model_props=MagicMock(),
