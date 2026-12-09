@@ -1,38 +1,14 @@
 {
     "llms": [
         {
-            "name": "ai-sage/GigaChat4-37B-A4B",
-            "size": "38GB",
+            "name": "abhisheke203/cadence-9b",
+            "size": "16GB",
             "supports_vision": null,
             "supports_audio": null
         },
         {
-            "name": "ai-sage/GigaChat4-708B-A41B",
-            "size": "676GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Akahsizrr/voltron-1.1-mini",
-            "size": "3GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Aleph-Alpha/Kolibri-1",
+            "name": "Aleph-Alpha/Bienenelfe-1",
             "size": "73GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Aleph-Alpha/Kolibri-1.1",
-            "size": "72GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "alesha-pro/I-Deleted-Linux-ZeroApp-2B",
-            "size": "9GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -49,26 +25,14 @@
             "supports_audio": null
         },
         {
+            "name": "allenai/Molmo3-8B",
+            "size": "32GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "Amazon-FMR/Ergo",
             "size": "583GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Amazon-FMR/Ergo-bf16",
-            "size": "2TB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Amazon-FMR/Ergo-mxfp8",
-            "size": "1TB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "ATH-MaaS/Marco-o1",
-            "size": "14GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -91,8 +55,14 @@
             "supports_audio": null
         },
         {
-            "name": "bharatgenai/Patram1.5-7B",
-            "size": "14GB",
+            "name": "benchflow/Feynman-0-Flash",
+            "size": "612GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
+            "name": "black-forest-labs/flung-8b",
+            "size": "16GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -111,30 +81,6 @@
         {
             "name": "casperhansen/llama-3.3-70b-instruct-awq",
             "size": "37GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "caveman-so/caveling-2-mini",
-            "size": "18GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "ccore/CCORE-Web-Coder-4B",
-            "size": "31GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "ccore/Inkling-2-Mini-3D-Coder",
-            "size": "141GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Cloudflare/clairic",
-            "size": "52GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -175,18 +121,6 @@
             "supports_audio": null
         },
         {
-            "name": "cyankiwi/Qwen3.5-27B-AWQ-4bit",
-            "size": "18GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "cyankiwi/Qwen3.6-27B-AWQ-INT4",
-            "size": "19GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "cyankiwi/Qwen3.8-27B-AWQ-INT4",
             "size": "19GB",
             "supports_vision": null,
@@ -207,18 +141,6 @@
         {
             "name": "dealignai/GLM-5.3-CYBERSECURITY-FP8",
             "size": "703GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-Coder-V2-Instruct",
-            "size": "439GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-Math-V2",
-            "size": "642GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -261,12 +183,6 @@
         {
             "name": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
             "size": "3GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-            "size": "27GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -367,12 +283,6 @@
             "supports_audio": null
         },
         {
-            "name": "Ex0bit/Inkblot-2-mini",
-            "size": "18GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "fancyfeast/llama-joycaption-beta-one-hf-llava",
             "size": "15GB",
             "supports_vision": true,
@@ -381,12 +291,6 @@
         {
             "name": "farbodtavakkoli/OTel-2.0-Decision-26B-A4B-4bit",
             "size": "97GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "farbodtavakkoli/OTel-2.0-LLM-31B-IT",
-            "size": "118GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -445,14 +349,14 @@
             "supports_audio": null
         },
         {
-            "name": "google/gemma-4-31B-it-qat-w4a16-ct",
-            "size": "21GB",
+            "name": "google/medgemma-1.5-4b-it",
+            "size": "8GB",
             "supports_vision": null,
             "supports_audio": null
         },
         {
-            "name": "google/medgemma-1.5-4b-it",
-            "size": "8GB",
+            "name": "google/medgemma-2-26B-A4B-it",
+            "size": "48GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -469,14 +373,20 @@
             "supports_audio": null
         },
         {
-            "name": "google/translategemma-27b-it",
-            "size": "51GB",
+            "name": "google/t5gemma-2b-2b-ul2-it",
+            "size": "10GB",
             "supports_vision": null,
             "supports_audio": null
         },
         {
             "name": "google/translategemma-4b-it",
             "size": "8GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
+            "name": "h2oai/h2o-danube3-500m-chat",
+            "size": "6GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -565,6 +475,12 @@
             "supports_audio": null
         },
         {
+            "name": "ibm-granite/granite-4.1-30b-fp8",
+            "size": "28GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "ibm-granite/granite-docling-258M",
             "size": "505MB",
             "supports_vision": null,
@@ -577,26 +493,8 @@
             "supports_audio": null
         },
         {
-            "name": "ibm-granite/granite-docling-v2-500m",
-            "size": "1GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "ibm-granite/granite-vision-5.0-4b",
-            "size": "7GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "IlyaGusev/saiga_llama3_8b",
             "size": "15GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "inclusionAI/LingSante-3.1-flash",
-            "size": "534GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -609,6 +507,12 @@
         {
             "name": "Infomaniak-AI/vllm-translategemma-4b-it",
             "size": "8GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
+            "name": "internlm/Sage-Evolve-35B",
+            "size": "67GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -627,12 +531,6 @@
         {
             "name": "kindlingai/glm-5.3-exlr8-k2-k3-k4",
             "size": "782GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "KRAFTON/Raon-1-mini",
-            "size": "30GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -703,12 +601,6 @@
             "supports_audio": null
         },
         {
-            "name": "MemTensor/MemT-1.0-Pro",
-            "size": "1TB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "meta-llama/Llama-4-Maverick-17B-128E-Instruct",
             "size": "748GB",
             "supports_vision": null,
@@ -733,18 +625,6 @@
             "supports_audio": null
         },
         {
-            "name": "Mia-AiLab/GLM-5.3-Flash-DERISKED-Cyber-EXL3-4bpw",
-            "size": "163GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "microsoft/Aion-1.0-Instruct-2.3B",
-            "size": "4GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "microsoft/bitnet-b1.58-2B-4T",
             "size": "1GB",
             "supports_vision": null,
@@ -753,12 +633,6 @@
         {
             "name": "microsoft/Fara-7B",
             "size": "15GB",
-            "supports_vision": true,
-            "supports_audio": null
-        },
-        {
-            "name": "microsoft/Mage-VL",
-            "size": "10GB",
             "supports_vision": true,
             "supports_audio": null
         },
@@ -801,12 +675,6 @@
         {
             "name": "microsoft/Phi-4-mini-instruct",
             "size": "7GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "migtissera/Tess-4.5-26B-A3B",
-            "size": "18GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -913,6 +781,12 @@
             "supports_audio": null
         },
         {
+            "name": "MubitLabs/Mubit-Qwen4-35B-A3B-NGram-Memory-512",
+            "size": "105GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "Nanbeige/Nanbeige4.1-3B",
             "size": "7GB",
             "supports_vision": null,
@@ -931,6 +805,12 @@
             "supports_audio": null
         },
         {
+            "name": "Nanbeige/Nanbeige4.3-3B",
+            "size": "7GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "NexaAI/Octopus-v2",
             "size": "4GB",
             "supports_vision": null,
@@ -945,12 +825,6 @@
         {
             "name": "nicosuter/Qwen3.8-27B-AWQ",
             "size": "20GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "nokeepai/Inkling-2-Mini-Unbound",
-            "size": "22GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -975,12 +849,6 @@
         {
             "name": "nvidia/LocateAnything-3B",
             "size": "7GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "nvidia/Nemotron-3.5-Parse",
-            "size": "2GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1045,18 +913,6 @@
             "supports_audio": null
         },
         {
-            "name": "nvidia/Qwen3.8-27B-NVFP4",
-            "size": "20GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "nvidia/Qwen3.8-27B-NVFP4-QAD",
-            "size": "18GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "nvidia/Qwen3.8-Flash-Next-FP4-Local",
             "size": "95GB",
             "supports_vision": null,
@@ -1087,8 +943,8 @@
             "supports_audio": null
         },
         {
-            "name": "occ-ai/OCC-4B",
-            "size": "8GB",
+            "name": "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+            "size": "192GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1135,6 +991,12 @@
             "supports_audio": null
         },
         {
+            "name": "openbmb/MiniCPM5-15B-A2.5B",
+            "size": "28GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "openbmb/MiniCPM5-1B",
             "size": "2GB",
             "supports_vision": null,
@@ -1153,12 +1015,6 @@
             "supports_audio": null
         },
         {
-            "name": "OpenGVLab/InternVL-Chat-V1-5",
-            "size": "47GB",
-            "supports_vision": true,
-            "supports_audio": null
-        },
-        {
             "name": "OpenGVLab/InternVL2-1B",
             "size": "1GB",
             "supports_vision": true,
@@ -1173,12 +1029,6 @@
         {
             "name": "OpenUncensored/Ergo-Uncensored",
             "size": "583GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "OpenUncensored/Inkling-2-Mini-Uncensored",
-            "size": "18GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1203,6 +1053,12 @@
         {
             "name": "ornith-ai/Ornith-1.0-9B",
             "size": "17GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
+            "name": "ornith-ai/Ornith-1.5-122B",
+            "size": "233GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1273,14 +1129,14 @@
             "supports_audio": null
         },
         {
-            "name": "QuantTrio/Qwen3-VL-32B-Instruct-AWQ",
-            "size": "19GB",
-            "supports_vision": true,
+            "name": "QuantTrio/Qwen3.5-27B-AWQ",
+            "size": "20GB",
+            "supports_vision": null,
             "supports_audio": null
         },
         {
-            "name": "QuantTrio/Qwen3.5-27B-AWQ",
-            "size": "20GB",
+            "name": "QuantTrio/Qwen3.6-35B-A3B-AWQ",
+            "size": "23GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1293,12 +1149,6 @@
         {
             "name": "Qwen/Qwen-AgentWorld-35B-A3B",
             "size": "64GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Qwen/Qwen2-72B-Instruct",
-            "size": "135GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1363,14 +1213,14 @@
             "supports_audio": null
         },
         {
-            "name": "Qwen/Qwen2.5-3B-Instruct",
-            "size": "5GB",
+            "name": "Qwen/Qwen2.5-32B-Instruct-GPTQ-Int8",
+            "size": "32GB",
             "supports_vision": null,
             "supports_audio": null
         },
         {
-            "name": "Qwen/Qwen2.5-3B-Instruct-AWQ",
-            "size": "2GB",
+            "name": "Qwen/Qwen2.5-3B-Instruct",
+            "size": "5GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1407,6 +1257,12 @@
         {
             "name": "Qwen/Qwen2.5-Coder-14B-Instruct",
             "size": "27GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
+            "name": "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ",
+            "size": "9GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1639,12 +1495,6 @@
             "supports_audio": null
         },
         {
-            "name": "Qwen/Qwen3-VL-235B-A22B-Thinking",
-            "size": "439GB",
-            "supports_vision": true,
-            "supports_audio": null
-        },
-        {
             "name": "Qwen/Qwen3-VL-2B-Instruct",
             "size": "4GB",
             "supports_vision": true,
@@ -1705,12 +1555,6 @@
             "supports_audio": null
         },
         {
-            "name": "Qwen/Qwen3.5-27B-FP8",
-            "size": "28GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "Qwen/Qwen3.5-2B",
             "size": "4GB",
             "supports_vision": null,
@@ -1723,12 +1567,6 @@
             "supports_audio": null
         },
         {
-            "name": "Qwen/Qwen3.5-35B-A3B-FP8",
-            "size": "34GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "Qwen/Qwen3.5-397B-A17B",
             "size": "751GB",
             "supports_vision": null,
@@ -1736,12 +1574,6 @@
         },
         {
             "name": "Qwen/Qwen3.5-4B",
-            "size": "8GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "Qwen/Qwen3.5-4B-Base",
             "size": "8GB",
             "supports_vision": null,
             "supports_audio": null
@@ -1819,14 +1651,14 @@
             "supports_audio": null
         },
         {
-            "name": "RadixArk/DaisyRose-27B",
-            "size": "51GB",
+            "name": "RadixArk/Qwen3.8-27B-NVFP4",
+            "size": "20GB",
             "supports_vision": null,
             "supports_audio": null
         },
         {
-            "name": "RadixArk/Qwen3.8-27B-NVFP4",
-            "size": "20GB",
+            "name": "RadixArk/Qwen3.8-Flash-Next-NVFP4",
+            "size": "126GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1843,6 +1675,12 @@
             "supports_audio": null
         },
         {
+            "name": "RecursiveSI/flint-v1.1",
+            "size": "74GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
             "size": "26GB",
             "supports_vision": null,
@@ -1851,12 +1689,6 @@
         {
             "name": "RedHatAI/gemma-4-26B-A4B-it-NVFP4",
             "size": "15GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "RedHatAI/gemma-4-31B-it-FP8-block",
-            "size": "31GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1885,6 +1717,12 @@
             "supports_audio": null
         },
         {
+            "name": "rwb-ai/BerryLM-OS",
+            "size": "34GB",
+            "supports_vision": null,
+            "supports_audio": null
+        },
+        {
             "name": "sensenova/SenseNova-Loop-9B",
             "size": "18GB",
             "supports_vision": null,
@@ -1894,12 +1732,6 @@
             "name": "ServiceNow-AI/Apriel-1.5-15b-Thinker",
             "size": "27GB",
             "supports_vision": true,
-            "supports_audio": null
-        },
-        {
-            "name": "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-3.9-5.6GB",
-            "size": "8GB",
-            "supports_vision": null,
             "supports_audio": null
         },
         {
@@ -1921,14 +1753,8 @@
             "supports_audio": null
         },
         {
-            "name": "stepfun-ai/Step3-VL-10B",
-            "size": "19GB",
-            "supports_vision": true,
-            "supports_audio": null
-        },
-        {
-            "name": "strata-engine/Inkling-2-Mini-Strata",
-            "size": "60GB",
+            "name": "SyzygyResearch/Majorana-1",
+            "size": "5GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -1951,8 +1777,8 @@
             "supports_audio": null
         },
         {
-            "name": "Tesslate/OmniCoder-9B",
-            "size": "17GB",
+            "name": "Teriminal-RSI/Terminal-RSI-27B",
+            "size": "51GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -2005,12 +1831,6 @@
             "supports_audio": null
         },
         {
-            "name": "unsloth/Llama-3.2-1B-Instruct",
-            "size": "2GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "unsloth/Qwen3.6-27B-NVFP4",
             "size": "21GB",
             "supports_vision": null,
@@ -2037,12 +1857,6 @@
         {
             "name": "vaultpls/LFM3-1.7B-Looped",
             "size": "6GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "webAI-Official/TwIL-8B",
-            "size": "67GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -2119,12 +1933,6 @@
             "supports_audio": null
         },
         {
-            "name": "zai-org/GLM-4.5-Air",
-            "size": "205GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
             "name": "zai-org/GLM-4.5V",
             "size": "200GB",
             "supports_vision": null,
@@ -2133,12 +1941,6 @@
         {
             "name": "zai-org/GLM-4.6",
             "size": "664GB",
-            "supports_vision": null,
-            "supports_audio": null
-        },
-        {
-            "name": "zai-org/GLM-4.6V",
-            "size": "200GB",
             "supports_vision": null,
             "supports_audio": null
         },
@@ -2193,6 +1995,16 @@
     ],
     "rerankers": [
         {
+            "name": "Alibaba-NLP/core-reranker-2b",
+            "size": "4GB",
+            "is_generative": true
+        },
+        {
+            "name": "Alibaba-NLP/core-reranker-8b",
+            "size": "16GB",
+            "is_generative": true
+        },
+        {
             "name": "Alibaba-NLP/gte-multilingual-reranker-base",
             "size": "600MB",
             "is_generative": false
@@ -2206,11 +2018,6 @@
             "name": "amber-tech/bert-multilingual-passage-reranking-msmarco",
             "size": "1GB",
             "is_generative": false
-        },
-        {
-            "name": "ana-lan/marginkv-qwen3-reranker-0.6b-docfirst-lora",
-            "size": "38MB",
-            "is_generative": true
         },
         {
             "name": "BAAI/bge-reranker-base",
@@ -2243,13 +2050,13 @@
             "is_generative": true
         },
         {
-            "name": "caveman-so/trim-1",
-            "size": "1MB",
+            "name": "boboliu/Qwen3-Reranker-4B-W4A16-G128",
+            "size": "2GB",
             "is_generative": true
         },
         {
-            "name": "cimo001/baai",
-            "size": "2GB",
+            "name": "caveman-so/trim-1",
+            "size": "1MB",
             "is_generative": true
         },
         {
@@ -2266,6 +2073,11 @@
             "name": "cross-encoder-testing/reranker-bert-tiny-gooaq-bce",
             "size": "17MB",
             "is_generative": false
+        },
+        {
+            "name": "cross-encoder/ettin-reranker-150m-v1",
+            "size": "4GB",
+            "is_generative": true
         },
         {
             "name": "cross-encoder/ettin-reranker-17m-v1",
@@ -2333,16 +2145,6 @@
             "is_generative": false
         },
         {
-            "name": "donghongjiang/SkillReason-reranker-0.6b",
-            "size": "1GB",
-            "is_generative": true
-        },
-        {
-            "name": "donghongjiang/SkillReason-reranker-4b",
-            "size": "7GB",
-            "is_generative": true
-        },
-        {
             "name": "Dongjin-kr/ko-reranker",
             "size": "4GB",
             "is_generative": false
@@ -2350,6 +2152,16 @@
         {
             "name": "dragonkue/bge-reranker-v2-m3-ko",
             "size": "2GB",
+            "is_generative": false
+        },
+        {
+            "name": "e3chovivi/ZhuangLLM-reranker",
+            "size": "1GB",
+            "is_generative": false
+        },
+        {
+            "name": "enricollen/setaccio-reranker-base",
+            "size": "519MB",
             "is_generative": false
         },
         {
@@ -2373,13 +2185,13 @@
             "is_generative": false
         },
         {
-            "name": "iamem/amem-reranker-minilm",
-            "size": "196MB",
+            "name": "ibm-granite/granite-embedding-reranker-english-r2",
+            "size": "574MB",
             "is_generative": false
         },
         {
-            "name": "ibm-granite/granite-embedding-reranker-english-r2",
-            "size": "574MB",
+            "name": "jafrilalam/bohuswar-reranker",
+            "size": "2GB",
             "is_generative": false
         },
         {
@@ -2413,13 +2225,13 @@
             "is_generative": true
         },
         {
-            "name": "lightblue/lb-reranker-0.5B-v1.0",
-            "size": "957MB",
+            "name": "jinaai/jina-reranker-v3.5-mlx",
+            "size": "1GB",
             "is_generative": true
         },
         {
-            "name": "litert-community/hs-rerank-1",
-            "size": "976MB",
+            "name": "lightblue/lb-reranker-0.5B-v1.0",
+            "size": "957MB",
             "is_generative": true
         },
         {
@@ -2453,18 +2265,18 @@
             "is_generative": false
         },
         {
+            "name": "MyBrainz/Nemotron-3.5-Rerank-8B-INT8-W8A8",
+            "size": "8GB",
+            "is_generative": false
+        },
+        {
             "name": "naver/provence-reranker-debertav3-v1",
             "size": "1GB",
             "is_generative": true
         },
         {
-            "name": "newtechstudio/bge-reranker-v2-m3-onnx",
-            "size": "2GB",
-            "is_generative": false
-        },
-        {
-            "name": "nlpai-lab/KURE-Reranker-base",
-            "size": "3GB",
+            "name": "niko0xdev/rlx-jina-v1-turbo-reranker-sdlc",
+            "size": "52MB",
             "is_generative": true
         },
         {
@@ -2500,6 +2312,11 @@
         {
             "name": "onnx-community/bge-reranker-v2-m3-ONNX",
             "size": "7GB",
+            "is_generative": false
+        },
+        {
+            "name": "p4ulbr4dl3y/ru-reranker-edge-150m-MLX",
+            "size": "289MB",
             "is_generative": false
         },
         {
@@ -2558,18 +2375,13 @@
             "is_generative": true
         },
         {
-            "name": "throwerdopey0/Qwen3-Reranker-4B-seq-cls-NVFP4",
-            "size": "3GB",
-            "is_generative": false
+            "name": "tencent/Tencent-Yuanbao-Reranker-v1.5-2B",
+            "size": "4GB",
+            "is_generative": true
         },
         {
             "name": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
             "size": "2GB",
-            "is_generative": false
-        },
-        {
-            "name": "woxpas-ai/bge-reranker-v2-m3-onnx",
-            "size": "3GB",
             "is_generative": false
         },
         {
@@ -2580,16 +2392,6 @@
         {
             "name": "Yuanbao-Search/Yuanbao-Reranker-0.6B",
             "size": "1GB",
-            "is_generative": true
-        },
-        {
-            "name": "Yuanbao-Search/Yuanbao-Reranker-4B",
-            "size": "7GB",
-            "is_generative": true
-        },
-        {
-            "name": "Yuanbao-Search/Yuanbao-Reranker-8B",
-            "size": "15GB",
             "is_generative": true
         },
         {
@@ -2609,10 +2411,6 @@
         }
     ],
     "embeddings": [
-        {
-            "name": "ai-forever/FRIDA-Embeddings-V2-2B",
-            "size": "4GB"
-        },
         {
             "name": "Alibaba-NLP/gte-multilingual-base",
             "size": "600MB"
@@ -2634,14 +2432,6 @@
             "size": "382MB"
         },
         {
-            "name": "dotproductx/breadbowl-embed-v1.3",
-            "size": "2GB"
-        },
-        {
-            "name": "FrontiersMind/EmbeddingNandi-150M",
-            "size": "287MB"
-        },
-        {
             "name": "FrontiersMind/EmbeddingNandi-450M",
             "size": "857MB"
         },
@@ -2652,6 +2442,10 @@
         {
             "name": "google/embeddinggemma-300m",
             "size": "1GB"
+        },
+        {
+            "name": "hindsight-ai/hs-embed-1",
+            "size": "391MB"
         },
         {
             "name": "ibm-granite/granite-embedding-748m-vision-r2",
@@ -2674,20 +2468,20 @@
             "size": "8GB"
         },
         {
-            "name": "intfloat/multilingual-e5-small",
-            "size": "2GB"
+            "name": "intfloat/multilingual-e5-large-instruct",
+            "size": "3GB"
         },
         {
-            "name": "jinaai/jina-embeddings-v2-small-en",
-            "size": "498MB"
+            "name": "intfloat/multilingual-e5-small",
+            "size": "2GB"
         },
         {
             "name": "jinaai/jina-embeddings-v3",
             "size": "5GB"
         },
         {
-            "name": "Linkup-Platform/linkup-sparseup-embed-v2",
-            "size": "578MB"
+            "name": "Kindi-Lab/kindi-embedding-nano",
+            "size": "464MB"
         },
         {
             "name": "mistralai/Mistral-Multimodal-Embed-1B",
@@ -2718,10 +2512,6 @@
             "size": "14GB"
         },
         {
-            "name": "Qwen/Qwen3-VL-Embedding-2B",
-            "size": "4GB"
-        },
-        {
             "name": "sentence-transformers/all-MiniLM-L6-v2",
             "size": "931MB"
         },
@@ -2742,12 +2532,12 @@
             "size": "9GB"
         },
         {
-            "name": "VAGOsolutions/SauerkrautLM-MoEdernColBERT-115M-Finance",
-            "size": "440MB"
+            "name": "tardellirs/DoZero-Embed-PT-1.5M",
+            "size": "13MB"
         },
         {
-            "name": "VAGOsolutions/SauerkrautLM-MoEdernColBERT-27M-Finance",
-            "size": "106MB"
+            "name": "UCSC-VLAA/OpenEmbed-2B",
+            "size": "4GB"
         },
         {
             "name": "Xenova/bge-base-en-v1.5",
